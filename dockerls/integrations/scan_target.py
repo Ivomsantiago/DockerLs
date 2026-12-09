@@ -26,6 +26,25 @@ if TYPE_CHECKING:
     from dockerls.infrastructure.network.host_guard import HostGuard
 
 
+# External scanners resolve names independently of DockerLs. Untrusted
+# names may only use known registry services unless the operator delegates
+# that trust explicitly. The DockerLs HTTP clients pin their own sockets.
+_SCANNER_TRUSTED_REGISTRIES = frozenset(
+    {
+        "cgr.dev",
+        "gcr.io",
+        "ghcr.io",
+        "mcr.microsoft.com",
+        "public.ecr.aws",
+        "quay.io",
+        "registry.access.redhat.com",
+        "registry.redhat.io",
+        "registry.suse.com",
+        "dhi.io",
+    }
+)
+
+
 def blocked_target_reason(reference: str, guard: HostGuard | None) -> str:
     """Why `reference` may not be scanned, or "" when it may.
 
@@ -39,9 +58,16 @@ def blocked_target_reason(reference: str, guard: HostGuard | None) -> str:
     host = registry_host_of(reference)
     if not host:
         return ""
-    if guard.allows(host):
+    decision = guard.decide(host)
+    explanation = guard.policy.explain(host, decision)
+    if explanation:
+        return explanation
+    if host.lower() in _SCANNER_TRUSTED_REGISTRIES or guard.policy.is_allowlisted(host):
         return ""
-    return guard.explain(host)
+    return (
+        "External scanners require network_allowed_hosts for custom registry origins "
+        "because they manage their own network connections."
+    )
 
 
 def blocked_scan_result(reference: str, scanner: str, reason: str) -> ScanResult:

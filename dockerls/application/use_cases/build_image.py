@@ -6,10 +6,12 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 
 # subprocess é necessário para invocar docker/trivy/grype; todas as chamadas
 # usam listas de argumentos, sem shell, com argv[0] resolvido por caminho.
 import subprocess  # nosec B404
+import tempfile
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -38,7 +40,7 @@ from dockerls.domain.value_objects.gate import (
     GateSet,
     GateVerdict,
 )
-from dockerls.domain.value_objects.image_reference import registry_host_of
+from dockerls.domain.value_objects.image_reference import registry_host_of, split_repository_and_tag
 from dockerls.domain.value_objects.inheritance import (
     InheritanceReport,
     attribute,
@@ -48,13 +50,16 @@ from dockerls.domain.value_objects.provenance import (
     ArtifactDigests,
     BuildProvenance,
     SourceDigests,
+    is_sha256_digest,
 )
 from dockerls.domain.value_objects.tristate import Tristate
 from dockerls.exit_codes import EXIT_ERROR, EXIT_OK, EXIT_POLICY
 from dockerls.infrastructure.hashing import ContextTooLargeError, hash_context, hash_file
 from dockerls.infrastructure.redaction import redact
+from dockerls.integrations.scan_report import grype_matches, trivy_results
 from dockerls.integrations.scan_target import blocked_target_reason
 from dockerls.utils.executables import ExecutableNotFoundError, resolve_executable
+from dockerls.utils.subprocess_runner import OutputTooLargeError, run_capture_text
 from dockerls.utils.validation import sanitize_image_name
 
 if TYPE_CHECKING:
@@ -298,8 +303,18 @@ class BuildImageUseCase:
             #     builds do mesmo --tag produzem relatórios indistinguíveis
             #     mesmo partindo de Dockerfiles diferentes, e o scan não fica
             #     ligado a artefato nenhum.
+            if sanitize_image_name(request.tag) != request.tag:
+                return BuildImageResponse(
+                    success=False, error="invalid shell or Docker argument", exit_code=EXIT_ERROR
+                )
             started_at = datetime.now(tz=UTC).isoformat()
             source_before = self._digest_source(request.context_path, dockerfile_path)
+            if (request.push or (request.policy and request.policy.require_provenance)) and (
+                not source_before.dockerfile or not source_before.context
+            ):
+                return BuildImageResponse(
+                    success=False, error="build input could not be measured", exit_code=EXIT_POLICY
+                )
 
             # 5. Construir imagem
             build_result = self._build_image(
@@ -332,9 +347,12 @@ class BuildImageUseCase:
             # 6. Scan pós-build
             scan_result = None
             if request.scan:
-                scan_result = self._enrich(self._scan_image(request.tag))
+                scan_result = self._enrich(
+                    self._scan_built_image(build_result.image_sha256 or "", request.tag)
+                )
 
             # 6b. Ciclo de Auto-Remediação Iterativo (Zero Vulnerabilidades)
+            current_df_path = dockerfile_path
             remediation_history: list[dict[str, Any]] = []
             if (
                 (request.auto_remediate or request.target_zero_vulns)
@@ -342,7 +360,6 @@ class BuildImageUseCase:
                 and scan_result
                 and scan_result.total_vulnerabilities > 0
             ):
-                current_df_path = dockerfile_path
                 for round_num in range(1, request.max_remediation_rounds + 1):
                     remediated_path, applied_actions = self._derive_and_write_remediated_dockerfile(
                         context_path=request.context_path,
@@ -358,6 +375,7 @@ class BuildImageUseCase:
                         f"[Auto-Remediation Round {round_num}] "
                         f"Rebuilding with {len(applied_actions)} fix(es)..."
                     )
+                    new_source = self._digest_source(request.context_path, remediated_path)
                     new_build = self._build_image(
                         context_path=request.context_path,
                         dockerfile_path=remediated_path,
@@ -378,30 +396,35 @@ class BuildImageUseCase:
                         )
                         break
 
+                    source_before = new_source
+                    source_after = self._digest_source(request.context_path, remediated_path)
                     build_result = new_build
                     current_df_path = remediated_path
                     prev_scan = scan_result
-                    new_scan = self._enrich(self._scan_image(request.tag))
-                    if new_scan:
-                        scan_result = new_scan
-                        remediation_history.append(
-                            {
-                                "round": round_num,
-                                "actions": applied_actions,
-                                "critical_before": prev_scan.critical,
-                                "critical_after": new_scan.critical,
-                                "high_before": prev_scan.high,
-                                "high_after": new_scan.high,
-                                "total_before": prev_scan.total_vulnerabilities,
-                                "total_after": new_scan.total_vulnerabilities,
-                            }
+                    new_scan = self._enrich(
+                        self._scan_built_image(build_result.image_sha256 or "", request.tag)
+                    )
+                    if new_scan is None:
+                        scan_result = None
+                        break
+                    scan_result = new_scan
+                    remediation_history.append(
+                        {
+                            "round": round_num,
+                            "actions": applied_actions,
+                            "critical_before": prev_scan.critical,
+                            "critical_after": new_scan.critical,
+                            "high_before": prev_scan.high,
+                            "high_after": new_scan.high,
+                            "total_before": prev_scan.total_vulnerabilities,
+                            "total_after": new_scan.total_vulnerabilities,
+                        }
+                    )
+                    if new_scan.total_vulnerabilities == 0:
+                        logger.info(
+                            f"Success: image achieved ZERO vulnerabilities in round {round_num}!"
                         )
-                        if new_scan.total_vulnerabilities == 0:
-                            logger.info(
-                                "Success: image achieved ZERO "
-                                f"vulnerabilities in round {round_num}!"
-                            )
-                            break
+                        break
 
             # 7. Verificar thresholds de falha. Entre o limiar da política e o
             #    da linha de comando vence o mais estrito: um arquivo no
@@ -482,26 +505,41 @@ class BuildImageUseCase:
 
             # 8. Push, se pedido. Só depois dos portões: publicar uma imagem
             #    que reprovou no scan derrota o propósito de ter o portão.
+            published_digest = ""
             if request.push:
+                if request.scan and scan_result is None:
+                    return BuildImageResponse(
+                        success=False,
+                        error="publish refused: the requested scan did not complete",
+                        exit_code=EXIT_POLICY,
+                    )
+                current = BuildProvenance(
+                    tag=request.tag,
+                    source=source_before,
+                    source_after=self._digest_source(request.context_path, current_df_path),
+                    artifact=ArtifactDigests(image_id=build_result.image_sha256 or ""),
+                )
                 # A entrada mudou durante o build: a imagem existe, mas não é a
                 # que foi medida. Publicá-la seria distribuir um artefato cuja
                 # procedência esta ferramenta acabou de declarar quebrada --
                 # a mesma substituição que ela recusa em todo lugar.
-                if source_before.dockerfile and source_before != source_after:
+                if not current.is_verified or (
+                    source_before.dockerfile != source_after.dockerfile
+                    or source_before.context != source_after.context
+                ):
                     return BuildImageResponse(
                         success=False,
                         image_tag=request.tag,
                         image_sha256=build_result.image_sha256,
                         validation=validation,
                         analysis=validation_result.analysis,
-                        error=(
-                            "publish refused: the Dockerfile or the context changed "
-                            "during the build, so the image does not correspond to the "
-                            "input that was measured. Rebuild from a stable tree."
-                        ),
+                        error=("publish refused: build input changed or could not be measured"),
                         exit_code=EXIT_POLICY,
                     )
-                push_error = self._push_image(request.tag, request.push_reference)
+                push_target = request.push_reference or request.tag
+                published_digest, push_error = self._push_image(
+                    build_result.image_sha256 or "", push_target
+                )
                 if push_error is not None:
                     return BuildImageResponse(
                         success=False,
@@ -520,8 +558,10 @@ class BuildImageUseCase:
                 source_after=source_after,
                 artifact=ArtifactDigests(
                     image_id=build_result.image_sha256 or "",
-                    repo_digest=self._repo_digest(request.push_reference or request.tag),
-                    published_reference=request.push_reference,
+                    repo_digest=published_digest,
+                    published_reference=(request.push_reference or request.tag)
+                    if request.push
+                    else "",
                     scanner=scan_result.scan_tool if scan_result else "",
                 ),
                 started_at=started_at,
@@ -860,7 +900,10 @@ class BuildImageUseCase:
             cmd = [resolve_executable("docker"), "build"]
 
             cmd.extend(["-t", tag])
-            cmd.extend(["-f", dockerfile_path])
+            dockerfile = Path(dockerfile_path)
+            if not dockerfile.is_absolute():
+                dockerfile = Path(context_path).absolute() / dockerfile
+            cmd.extend(["-f", str(dockerfile)])
 
             if options.no_cache:
                 cmd.append("--no-cache")
@@ -901,14 +944,19 @@ class BuildImageUseCase:
             if options.buildkit:
                 env["DOCKER_BUILDKIT"] = "1"
 
-            result = subprocess.run(  # nosec B603  # noqa: S603
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=3600,  # 1 hora timeout
-                env={**os.environ, **env},
-                check=False,
-            )
+            with tempfile.TemporaryDirectory(prefix="dockerls-build-") as workspace:
+                iidfile = Path(workspace) / "image-id"
+                cmd[-1:-1] = ["--iidfile", str(iidfile)]
+                result = run_capture_text(
+                    cmd,
+                    max_output_bytes=MAX_BUILD_OUTPUT_CHARS,
+                    timeout=3600,
+                    env={**os.environ, **env},
+                )
+                image_id = ""
+                if iidfile.is_file():
+                    with iidfile.open("rb") as handle:
+                        image_id = handle.read(128).decode("ascii").strip()
 
             stdout = _safe_process_output(result.stdout)
             stderr = _safe_process_output(result.stderr)
@@ -927,7 +975,18 @@ class BuildImageUseCase:
                 )
 
             # Extrair informações da imagem
-            image_info = self._get_image_info(tag)
+            if not is_sha256_digest(image_id):
+                return BuildResult(
+                    success=False, error_message="Docker did not report a valid image ID"
+                )
+            image_info = self._get_image_info(image_id)
+            # BuildKit can report a manifest digest; Docker inspect resolves
+            # that immutable digest to the local image configuration ID.
+            local_image_id = image_info.get("Id", "")
+            if not is_sha256_digest(local_image_id):
+                return BuildResult(
+                    success=False, error_message="Docker could not inspect the built image"
+                )
 
             end_time = datetime.now()
             build_time = (end_time - start_time).total_seconds()
@@ -935,8 +994,8 @@ class BuildImageUseCase:
             return BuildResult(
                 success=True,
                 image_tag=tag,
-                image_id=image_info.get("Id"),
-                image_sha256=image_info.get("Id"),
+                image_id=local_image_id,
+                image_sha256=local_image_id,
                 build_time_seconds=build_time,
                 layers_count=len(image_info.get("RootFS", {}).get("Layers", [])),
                 image_size_bytes=image_info.get("Size", 0),
@@ -946,7 +1005,7 @@ class BuildImageUseCase:
 
         except ExecutableNotFoundError as e:
             return BuildResult(success=False, error_message=str(e), logs=logs)
-        except subprocess.TimeoutExpired:
+        except (TimeoutError, subprocess.TimeoutExpired):
             return BuildResult(
                 success=False,
                 error_message="Build timeout (1 hour)",
@@ -960,38 +1019,58 @@ class BuildImageUseCase:
                 logs=logs,
             )
 
-    def _push_image(self, tag: str, destination: str = "") -> str | None:
-        """Publica a imagem no destino. Devolve a mensagem de erro, ou None.
-
-        Antes disto o push usava a tag local como está. Numa tag sem host --
-        `dockerls:1.5.0`, que é a forma que todo mundo digita -- isso vira uma
-        tentativa de publicar em `docker.io/library/dockerls`, recusada com um
-        "denied" que não explica nada. Com um destino, a imagem é reetiquetada
-        antes: é o passo que faltava entre escolher o registry e publicar nele.
-        """
-        target = destination.strip() or tag
-        if target != tag:
-            retag_error = self._run_docker(
-                ["tag", tag, target], timeout=60, action=f"Retag to {target}"
+    def _push_image(self, image_id: str, destination: str) -> tuple[str, str | None]:
+        """Tag the measured image and capture this push's immutable digest."""
+        try:
+            target = sanitize_image_name(destination)
+        except ValueError:
+            return "", "push destination is not a valid image reference"
+        retag_error = self._run_docker(
+            ["tag", image_id, target], timeout=60, action=f"Retag to {target}"
+        )
+        if retag_error is not None:
+            return "", retag_error
+        if self._get_image_info(target).get("Id") != image_id:
+            return "", "push tag no longer points to the measured image"
+        try:
+            result = run_capture_text(
+                [resolve_executable("docker"), "push", target],
+                timeout=1800,
+                max_output_bytes=MAX_BUILD_OUTPUT_CHARS,
             )
-            if retag_error is not None:
-                return retag_error
-
-        logger.debug(f"Publishing image: {target}")
-        return self._run_docker(["push", target], timeout=1800, action=f"Push of {target}")
+        except (ExecutableNotFoundError, OSError, OutputTooLargeError) as e:
+            return "", f"push failed: {e}"
+        if result.returncode != 0:
+            return "", _safe_process_output(result.stderr, limit=500) or "docker push failed"
+        if self._get_image_info(target).get("Id") != image_id:
+            return "", "push tag changed while the image was being published"
+        _, tag = split_repository_and_tag(target)
+        prefix = re.escape(tag or "latest")
+        digests = set(
+            re.findall(
+                rf"(?m)^{prefix}: digest: (sha256:[0-9a-f]{{64}}) size: [0-9]+\s*$",
+                result.stdout,
+            )
+        )
+        if len(digests) != 1:
+            return "", "Docker did not report a unique digest for the pushed tag"
+        return digests.pop(), None
 
     @staticmethod
     def _run_docker(args: list[str], *, timeout: int, action: str) -> str | None:
         """Um comando do docker, com o erro em texto em vez de exceção."""
         try:
-            result = subprocess.run(  # nosec B603  # noqa: S603
+            result = run_capture_text(
                 [resolve_executable("docker"), *args],
-                capture_output=True,
-                text=True,
+                max_output_bytes=MAX_BUILD_OUTPUT_CHARS,
                 timeout=timeout,
-                check=False,
             )
-        except (ExecutableNotFoundError, OSError, subprocess.SubprocessError) as e:
+        except (
+            ExecutableNotFoundError,
+            OSError,
+            subprocess.SubprocessError,
+            OutputTooLargeError,
+        ) as e:
             return f"{action} failed: {e}"
 
         if result.returncode != 0:
@@ -1002,12 +1081,10 @@ class BuildImageUseCase:
     def _get_image_info(self, tag: str) -> dict[str, Any]:
         """Obtém informações da imagem construída."""
         try:
-            result = subprocess.run(  # nosec B603  # noqa: S603
+            result = run_capture_text(
                 [resolve_executable("docker"), "image", "inspect", tag],
-                capture_output=True,
-                text=True,
+                max_output_bytes=4 * 1024 * 1024,
                 timeout=30,
-                check=False,
             )
 
             if result.returncode == 0:
@@ -1021,6 +1098,12 @@ class BuildImageUseCase:
             logger.warning(f"Could not read the image info: {e}")
             return {}
 
+    def _scan_built_image(self, image_id: str, tag: str) -> ScanResult | None:
+        if not is_sha256_digest(image_id):
+            logger.warning(f"Could not identify the local image built as {tag}")
+            return None
+        return self._scan_image(image_id)
+
     def _scan_image(self, image_tag: str) -> ScanResult | None:
         """Executa scan de segurança na imagem."""
         try:
@@ -1028,7 +1111,8 @@ class BuildImageUseCase:
         except ValueError as e:
             logger.warning(f"Refusing to scan {image_tag!r}: {e}")
             return None
-        blocked = blocked_target_reason(safe_tag, self._guard)
+        local = is_sha256_digest(safe_tag)
+        blocked = "" if local else blocked_target_reason(safe_tag, self._guard)
         if blocked:
             logger.warning(f"Refusing to scan {safe_tag} with trivy/grype: {blocked}")
             return None
@@ -1038,24 +1122,24 @@ class BuildImageUseCase:
 
         try:
             # Tentar usar Trivy
-            result = subprocess.run(  # nosec B603  # noqa: S603
+            result = run_capture_text(
                 [
                     resolve_executable("trivy"),
                     "image",
+                    *(["--image-src", "docker"] if local else []),
                     "--format",
                     "json",
                     "--severity",
                     "CRITICAL,HIGH,MEDIUM,LOW,UNKNOWN",
                     safe_tag,
                 ],
-                capture_output=True,
-                text=True,
                 timeout=600,  # 10 minutos
-                check=False,
             )
 
             if result.returncode == 0 and result.stdout:
-                scan = self._parse_trivy_scan(json.loads(result.stdout))
+                scan = self._parse_trivy_scan(
+                    json.loads(result.stdout), image_id=safe_tag if local else ""
+                )
                 scan.scan_time_seconds = (datetime.now() - start_time).total_seconds()
                 return scan
             logger.warning(f"Trivy falhou (exit {result.returncode}), tentando Grype...")
@@ -1067,21 +1151,20 @@ class BuildImageUseCase:
 
         # Fallback: tentar Grype
         try:
-            result = subprocess.run(  # nosec B603  # noqa: S603
+            result = run_capture_text(
                 [
                     resolve_executable("grype"),
-                    safe_tag,
+                    f"docker:{safe_tag}" if local else safe_tag,
                     "-o",
                     "json",
                 ],
-                capture_output=True,
-                text=True,
                 timeout=600,
-                check=False,
             )
 
             if result.returncode == 0 and result.stdout:
-                scan = self._parse_grype_scan(json.loads(result.stdout))
+                scan = self._parse_grype_scan(
+                    json.loads(result.stdout), image_id=safe_tag if local else ""
+                )
                 scan.scan_time_seconds = (datetime.now() - start_time).total_seconds()
                 return scan
 
@@ -1092,14 +1175,14 @@ class BuildImageUseCase:
         return None
 
     @staticmethod
-    def _parse_trivy_scan(data: dict[str, Any]) -> ScanResult:
+    def _parse_trivy_scan(data: dict[str, Any], *, image_id: str = "") -> ScanResult:
         """Converte o JSON do Trivy em contagens por severidade."""
         counts = dict.fromkeys(("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"), 0)
         fixable = 0
         vulnerabilities: list[dict[str, Any]] = []
 
-        for finding in data.get("Results", []):
-            for vuln in finding.get("Vulnerabilities", []):
+        for finding in trivy_results(data, image_id=image_id):
+            for vuln in finding.get("Vulnerabilities") or []:
                 severity = str(vuln.get("Severity", "UNKNOWN")).upper()
                 counts[severity if severity in counts else "UNKNOWN"] += 1
                 if vuln.get("FixedVersion"):
@@ -1117,7 +1200,7 @@ class BuildImageUseCase:
         return BuildImageUseCase._scan_result(counts, fixable, vulnerabilities, "trivy")
 
     @staticmethod
-    def _parse_grype_scan(data: dict[str, Any]) -> ScanResult:
+    def _parse_grype_scan(data: dict[str, Any], *, image_id: str = "") -> ScanResult:
         """Converte o JSON do Grype em contagens por severidade.
 
         Este parser não existia: o fallback devolvia um `ScanResult()` zerado
@@ -1129,7 +1212,7 @@ class BuildImageUseCase:
         fixable = 0
         vulnerabilities: list[dict[str, Any]] = []
 
-        for match in data.get("matches", []):
+        for match in grype_matches(data, image_id=image_id):
             vuln = match.get("vulnerability", {})
             severity = str(vuln.get("severity", "UNKNOWN")).upper()
             # Grype tem uma faixa a mais que o Trivy; sem isso ela cairia em
@@ -1139,7 +1222,7 @@ class BuildImageUseCase:
             counts[severity if severity in counts else "UNKNOWN"] += 1
 
             artifact = match.get("artifact", {})
-            fixed_versions = vuln.get("fix", {}).get("versions", []) or []
+            fixed_versions = (vuln.get("fix") or {}).get("versions") or []
             if fixed_versions:
                 fixable += 1
             vulnerabilities.append(
@@ -1522,6 +1605,7 @@ class BuildImageUseCase:
             else Path(dockerfile_path)
         )
 
+        root = root.resolve()
         dockerfile_digest = ""
         base_images: dict[str, str] = {}
         if dockerfile.is_file():
@@ -1533,8 +1617,10 @@ class BuildImageUseCase:
 
         context_digest, counted = "", 0
         try:
-            context_digest, counted = hash_context(root)
-        except (OSError, ContextTooLargeError) as e:
+            override = dockerfile.with_name(dockerfile.name + ".dockerignore")
+            ignore = override if override.exists() or override.is_symlink() else None
+            context_digest, counted = hash_context(root, dockerignore=ignore)
+        except (OSError, UnicodeError, ContextTooLargeError) as e:
             logger.warning(f"Could not digest the context {root}: {e}")
 
         revision, dirty = self._git_state(root)
@@ -1596,16 +1682,6 @@ class BuildImageUseCase:
             return revision.stdout.strip(), bool(status.stdout.strip())
         except (ExecutableNotFoundError, OSError, subprocess.SubprocessError):
             return "", False
-
-    def _repo_digest(self, reference: str) -> str:
-        """O digest do manifesto, que só existe depois de um push."""
-        info = self._get_image_info(reference)
-        digests = info.get("RepoDigests") or []
-        for entry in digests:
-            _, separator, digest = str(entry).partition("@")
-            if separator:
-                return digest
-        return ""
 
     @staticmethod
     def _archive_provenance(provenance: BuildProvenance, destination: str) -> None:

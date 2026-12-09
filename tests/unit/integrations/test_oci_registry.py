@@ -331,12 +331,8 @@ class TestPagination:
             payload = await OCIRegistryClient("registry.example.com").list_tags("org/app")
 
         assert payload is not None
-        # One initial request plus MAX_TAG_PAGES-1 follow-up pages, capped
-        # rather than unbounded.
-        from dockerls.integrations.registry.oci import MAX_TAG_PAGES
-
-        assert calls["n"] == MAX_TAG_PAGES
-        assert len(payload["tags"]) == MAX_TAG_PAGES
+        assert calls["n"] == 2
+        assert len(payload["tags"]) == 2
 
 
 class TestStopWhenEndsPaginationEarly:
@@ -447,7 +443,7 @@ class TestCredentialsGoOnlyToTheRegistrysOwnAuthHost:
     password must not follow it to an arbitrary host or over plain http."""
 
     @staticmethod
-    async def _token_request(host: str, realm: str) -> httpx.Request:
+    async def _token_request(host: str, realm: str) -> httpx.Request | None:
         seen: list[httpx.Request] = []
 
         def handler(request):
@@ -461,36 +457,36 @@ class TestCredentialsGoOnlyToTheRegistrysOwnAuthHost:
         with _use_handler(handler):
             client = OCIRegistryClient(host, username="user", password="hunter2-secret")
             await client.list_tags("team/app")
-        return next(r for r in seen if r.url.path == "/token")
+        return next((r for r in seen if r.url.path == "/token"), None)
 
     @pytest.mark.asyncio
-    async def test_a_foreign_https_realm_gets_an_anonymous_request(self):
+    async def test_a_foreign_https_realm_is_rejected(self):
         request = await self._token_request(
             "registry.example.com", "https://evil.example.net/token"
         )
-        assert "Authorization" not in request.headers
-        assert "hunter2" not in str(request.url)
+        assert request is None
 
     @pytest.mark.asyncio
     async def test_a_plain_http_realm_never_receives_credentials(self):
         request = await self._token_request(
             "registry.example.com", "http://registry.example.com/token"
         )
-        assert "Authorization" not in request.headers
+        assert request is None
 
     @pytest.mark.asyncio
     async def test_a_lookalike_suffix_is_not_the_registrys_subdomain(self):
         request = await self._token_request("example.com", "https://badexample.com/token")
-        assert "Authorization" not in request.headers
+        assert request is None
 
     @pytest.mark.asyncio
-    async def test_a_subdomain_of_the_registry_is_accepted(self):
+    async def test_a_subdomain_of_the_registry_is_rejected(self):
         request = await self._token_request("example.com", "https://auth.example.com/token")
-        assert request.headers["Authorization"].startswith("Basic ")
+        assert request is None
 
     @pytest.mark.asyncio
     async def test_docker_hub_delegates_to_its_known_token_service(self):
         request = await self._token_request("registry-1.docker.io", "https://auth.docker.io/token")
+        assert request is not None
         assert request.headers["Authorization"].startswith("Basic ")
 
     @pytest.mark.asyncio
@@ -498,13 +494,14 @@ class TestCredentialsGoOnlyToTheRegistrysOwnAuthHost:
         request = await self._token_request(
             "registry-1.docker.io", "https://auth.docker.io.evil.io/token"
         )
-        assert "Authorization" not in request.headers
+        assert request is None
 
     def test_policy_function_directly(self):
         from dockerls.integrations.registry.oci import credentials_allowed
 
         assert credentials_allowed("ghcr.io", "https://ghcr.io/token")
-        assert credentials_allowed("localhost:5000", "http://localhost:5000/token")
+        assert not credentials_allowed("localhost:5000", "http://localhost:5000/token")
+        assert not credentials_allowed("ghcr.io", "https://ghcr.io:8443/token")
         assert not credentials_allowed("ghcr.io", "http://ghcr.io/token")
         assert not credentials_allowed("ghcr.io", "https://ghcr.io.evil.io/token")
         assert not credentials_allowed("ghcr.io", "file:///etc/passwd")

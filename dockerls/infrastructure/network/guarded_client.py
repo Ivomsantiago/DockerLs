@@ -1,107 +1,189 @@
-"""Apply the network policy to *every* request, not just the first one.
-
-Checking the host of a reference before opening a client is necessary and
-not sufficient. Two things happen after that check that can move the
-request somewhere else entirely, and both are controlled by the far end:
-
-* **Redirects.** `follow_redirects=True` means a registry answering `302
-  Location: http://169.254.169.254/latest/meta-data/iam/security-credentials/`
-  gets that request issued from inside the client, with the guard's verdict
-  on the *original* host still standing. The reference looked innocuous
-  because it was; the destination was chosen afterwards.
-* **`WWW-Authenticate`.** The OCI token dance takes the URL to authenticate
-  against from a header the registry sends back (`Bearer realm="..."`). That
-  is a remote party naming a URL this process will then fetch. It is the
-  same primitive as an open redirect, arriving through a different door.
-
-An `httpx` request event hook fires once per hop -- the initial request and
-every redirect -- which is exactly the granularity the policy needs. Raising
-from the hook aborts the transfer before the socket for that hop is opened.
-
-The scheme is checked in the same place. `Location: file:///etc/shadow` and
-`Location: gopher://...` are not requests this tool has any reason to make,
-and an allowlist of `http`/`https` is cheaper to reason about than an
-exhaustive list of what to refuse.
-"""
+"""Validate redirect URLs and connect only to DNS addresses approved by policy."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import asyncio
+from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING, Any
 
+import httpcore
 import httpx
-from loguru import logger
+
+from dockerls.domain.value_objects.network_policy import NetworkDecision
+from dockerls.infrastructure.network.host_guard import HostGuard, _resolve
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine
-    from typing import Any
-
-    from dockerls.infrastructure.network.host_guard import HostGuard
-
-#: The only schemes a hop may use. Anything else is refused by name.
-ALLOWED_SCHEMES = frozenset({"http", "https"})
+    from collections.abc import AsyncIterator, Callable, Iterable
 
 
 class BlockedRequestError(httpx.HTTPError):
-    """A hop the network policy refused.
-
-    Derived from `httpx.HTTPError` deliberately: every caller in this
-    codebase already treats an `HTTPError` as "could not determine", which
-    is the correct reading of a refused request. A new exception type would
-    have escaped those handlers and turned a policy decision into a crash --
-    and a crash is a worse answer than an explicit unknown.
-    """
-
     def __init__(self, url: httpx.URL, reason: str):
         self.url = url
         self.reason = reason
         super().__init__(reason)
 
 
-def guard_request(guard: HostGuard, request: httpx.Request) -> None:
-    """Raise `BlockedRequestError` unless `request` is within policy."""
-    url = request.url
-    if url.scheme not in ALLOWED_SCHEMES:
-        # httpx normalises an unsupported scheme to the empty string, so the
-        # message names what it required rather than what it got -- and the
-        # URL itself is never echoed, because a token can live in its query.
-        raise BlockedRequestError(
-            url,
-            f"Refusing a request whose scheme is not one of "
-            f"{'/'.join(sorted(ALLOWED_SCHEMES))} (got {url.scheme or 'none'}).",
-        )
-    # `url.netloc` carries any userinfo; `host` and `port` do not, and the
-    # guard must judge the name that will actually be resolved.
-    host = url.host if url.port is None else f"{url.host}:{url.port}"
-    if not host:
-        raise BlockedRequestError(url, "Refusing a request with no host.")
-    if not guard.allows(host):
-        raise BlockedRequestError(url, guard.explain(host))
+def _authority(host: str, port: int | None) -> str:
+    if port is None:
+        return host
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
-def request_hook(guard: HostGuard) -> Callable[[httpx.Request], Coroutine[Any, Any, None]]:
-    """An `httpx` async request event hook enforcing `guard` on every hop."""
+def _guard_request(guard: HostGuard, request: httpx.Request) -> None:
+    validate_url(request.url, https_only=False)
+    host = _authority(request.url.host, request.url.port)
+    decision = guard.decide(host)
+    if decision not in (NetworkDecision.ALLOWED, NetworkDecision.ALLOWED_BY_ALLOWLIST):
+        raise BlockedRequestError(request.url, guard.policy.explain(host, decision))
 
-    async def _hook(request: httpx.Request) -> None:
+
+class _PinnedBackend(httpcore.AnyIOBackend):
+    def __init__(self, guard: HostGuard):
+        self._guard = guard
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        # The pool retains the original origin for HTTP Host and TLS SNI.
+        # Only this socket-opening call receives the vetted numeric address.
+        authority = _authority(host, port)
         try:
-            guard_request(guard, request)
-        except BlockedRequestError as e:
-            logger.warning(f"Blocked request to {e.url.host}: {e.reason}")
-            raise
+            async with asyncio.timeout(timeout):
+                addresses = await asyncio.to_thread(_resolve, host)
+                policy = self._guard.policy
+                if not policy.is_allowlisted(authority):
+                    decision = policy.decide_addresses(addresses)
+                    if decision != NetworkDecision.ALLOWED:
+                        raise httpcore.ConnectError(policy.explain(authority, decision))
+                last_error: Exception | None = None
+                for address in dict.fromkeys(addresses):
+                    try:
+                        return await super().connect_tcp(
+                            str(address),
+                            port,
+                            local_address=local_address,
+                            socket_options=socket_options,
+                        )
+                    except (httpcore.ConnectError, httpcore.ConnectTimeout) as e:
+                        last_error = e
+                raise httpcore.ConnectError(
+                    f"No reachable vetted address for {authority}"
+                ) from last_error
+        except TimeoutError as e:
+            raise httpcore.ConnectTimeout(f"Connection timed out for {authority}") from e
 
-    return _hook
 
-
-def guarded_async_client(guard: HostGuard | None, **kwargs: Any) -> httpx.AsyncClient:
-    """An `httpx.AsyncClient` whose every hop is checked against `guard`.
-
-    A `None` guard builds an ordinary client: the callers that reach fixed,
-    vendor-owned endpoints (and are constructed in places with no guard to
-    hand) keep working unchanged rather than silently losing their network.
-    Those callers pass `follow_redirects=False`, so there is no second hop
-    to police in the first place.
-    """
-    if guard is None:
-        return httpx.AsyncClient(**kwargs)
+def guarded_async_client(
+    guard: HostGuard | None, *, https_only: bool = False, **kwargs: Any
+) -> httpx.AsyncClient:
+    guard = guard or HostGuard()
     hooks = dict(kwargs.pop("event_hooks", None) or {})
-    hooks["request"] = [*hooks.get("request", []), request_hook(guard)]
-    return httpx.AsyncClient(event_hooks=hooks, **kwargs)
+    transport = kwargs.pop("transport", None)
+    injected_transport = transport is not None
+
+    async def validate(request: httpx.Request) -> None:
+        validate_url(request.url, https_only=https_only)
+        if injected_transport:
+            await asyncio.to_thread(_guard_request, guard, request)
+
+    hooks["request"] = [*hooks.get("request", []), validate]
+    if transport is None:
+        # The pool is installed on HTTPX's adapter so HTTPX still maps HTTP
+        # errors, cookies and response streams in the usual way.
+        adapter = httpx.AsyncHTTPTransport(trust_env=False)
+        adapter._pool = httpcore.AsyncConnectionPool(
+            ssl_context=httpx.create_ssl_context(trust_env=True),
+            max_connections=100,
+            max_keepalive_connections=20,
+            network_backend=_PinnedBackend(guard),
+        )
+        transport = adapter
+    return httpx.AsyncClient(event_hooks=hooks, transport=transport, trust_env=False, **kwargs)
+
+
+def validate_url(url: httpx.URL, *, https_only: bool = True) -> None:
+    schemes = {"https"} if https_only else {"http", "https"}
+    if url.scheme not in schemes:
+        raise BlockedRequestError(url, "Refusing an unsafe URL scheme")
+    if not url.host or url.userinfo:
+        raise BlockedRequestError(url, "Refusing an unsafe network URL")
+
+
+def origin(url: httpx.URL) -> tuple[str, str, int | None]:
+    return url.scheme, url.host, url.port
+
+
+@asynccontextmanager
+async def bounded_stream(
+    client: httpx.AsyncClient,
+    request: httpx.Request,
+    *,
+    redirect_allowed: Callable[[httpx.URL], bool] | None = None,
+    sensitive: bool = False,
+    total_timeout: float = 45,
+) -> AsyncIterator[httpx.Response]:
+    """Close redirect bodies unread and independently validate every hop."""
+    async with asyncio.timeout(total_timeout):
+        original = origin(request.url)
+        for _ in range(6):
+            validate_url(request.url)
+            request.headers["accept-encoding"] = "identity"
+            response = await client.send(request, stream=True, follow_redirects=False)
+            try:
+                next_request = response.next_request
+                if next_request is None or sensitive:
+                    yield response
+                    return
+                target = next_request.url
+                if origin(target) != original and (
+                    redirect_allowed is None or not redirect_allowed(target)
+                ):
+                    raise BlockedRequestError(target, "Redirect origin is not approved")
+                request = next_request
+            finally:
+                await response.aclose()
+        raise httpx.TooManyRedirects("Too many redirects")
+
+
+class BodyTooLargeError(httpx.HTTPError):
+    """The streamed response exceeded the operation's byte budget."""
+
+
+async def read_bounded(response: httpx.Response, limit: int) -> bytes:
+    if response.headers.get("content-encoding", "identity").lower() != "identity":
+        raise BodyTooLargeError("Unexpected compressed HTTP response")
+    length = response.headers.get("content-length", "")
+    if (
+        response.request.method != "HEAD"
+        and length.isascii()
+        and length.isdigit()
+        and (len(length) > 20 or int(length) > limit)
+    ):
+        raise BodyTooLargeError(f"Response exceeds {limit} bytes")
+    body = bytearray()
+    async for block in response.aiter_bytes():
+        if len(body) + len(block) > limit:
+            raise BodyTooLargeError(f"Response exceeds {limit} bytes")
+        body.extend(block)
+    return bytes(body)
+
+
+async def bounded_request(
+    client: httpx.AsyncClient, request: httpx.Request, *, limit: int, sensitive: bool = False
+) -> httpx.Response:
+    try:
+        async with bounded_stream(client, request, sensitive=sensitive) as response:
+            content = await read_bounded(response, limit) if response.is_success else b""
+            # Bytes have already been decompressed by HTTPX.
+            headers = response.headers.copy()
+            headers.pop("content-encoding", None)
+            return httpx.Response(
+                response.status_code, headers=headers, content=content, request=response.request
+            )
+    except TimeoutError as e:
+        raise httpx.ReadTimeout("Response exceeded the total time budget", request=request) from e

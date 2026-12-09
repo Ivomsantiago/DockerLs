@@ -16,8 +16,15 @@ from dockerls.domain.value_objects.provenance import (
     SourceDigests,
 )
 
-_BEFORE = SourceDigests(dockerfile="sha256:aa", context="sha256:bb", context_files=12)
-_ARTIFACT = ArtifactDigests(image_id="sha256:cc", scanner="trivy")
+_BEFORE = SourceDigests(
+    dockerfile="sha256:" + "a" * 64,
+    context="sha256:" + "b" * 64,
+    context_files=12,
+)
+_ARTIFACT = ArtifactDigests(
+    image_id="sha256:" + "c" * 64,
+    scanner="trivy",
+)
 
 
 class TestVerification:
@@ -32,7 +39,10 @@ class TestVerification:
         record = BuildProvenance(
             tag="app:1.0",
             source=_BEFORE,
-            source_after=SourceDigests(dockerfile="sha256:OUTRO", context="sha256:bb"),
+            source_after=SourceDigests(
+                dockerfile="sha256:" + "f" * 64,
+                context="sha256:" + "b" * 64,
+            ),
             artifact=_ARTIFACT,
         )
         assert record.status is ProvenanceStatus.INPUT_CHANGED
@@ -42,7 +52,10 @@ class TestVerification:
         record = BuildProvenance(
             tag="app:1.0",
             source=_BEFORE,
-            source_after=SourceDigests(dockerfile="sha256:aa", context="sha256:OUTRO"),
+            source_after=SourceDigests(
+                dockerfile="sha256:" + "a" * 64,
+                context="sha256:" + "f" * 64,
+            ),
             artifact=_ARTIFACT,
         )
         assert record.status is ProvenanceStatus.INPUT_CHANGED
@@ -65,17 +78,20 @@ class TestArchivedDocument:
         record = BuildProvenance(
             tag="app:1.0",
             source=SourceDigests(
-                dockerfile="sha256:aa",
-                context="sha256:bb",
+                dockerfile="sha256:" + "a" * 64,
+                context="sha256:" + "b" * 64,
                 context_files=3,
-                base_images={"python:3.12-alpine@sha256:dd": "sha256:dd"},
+                base_images={"python:3.12-alpine@sha256:dd": "sha256:" + "d" * 64},
                 git_revision="abc123",
                 git_dirty=True,
             ),
-            source_after=SourceDigests(dockerfile="sha256:aa", context="sha256:bb"),
+            source_after=SourceDigests(
+                dockerfile="sha256:" + "a" * 64,
+                context="sha256:" + "b" * 64,
+            ),
             artifact=ArtifactDigests(
-                image_id="sha256:cc",
-                repo_digest="sha256:ee",
+                image_id="sha256:" + "c" * 64,
+                repo_digest="sha256:" + "e" * 64,
                 published_reference="meuacr.azurecr.io/apps/app:1.0",
                 scanner="trivy",
             ),
@@ -83,9 +99,12 @@ class TestArchivedDocument:
         document = record.to_dict()
         assert document["status"] == "VERIFIED"
         assert document["source"]["git_dirty"] is True
-        assert document["source"]["base_images"]["python:3.12-alpine@sha256:dd"] == "sha256:dd"
-        assert document["artifact"]["repo_digest"] == "sha256:ee"
-        assert document["source_after_build"]["context_sha256"] == "sha256:bb"
+        assert (
+            document["source"]["base_images"]["python:3.12-alpine@sha256:dd"]
+            == "sha256:" + "d" * 64
+        )
+        assert document["artifact"]["repo_digest"] == "sha256:" + "e" * 64
+        assert document["source_after_build"]["context_sha256"] == "sha256:" + "b" * 64
 
     def test_a_moving_base_tag_is_recorded_as_such(self):
         # Uma base sem digest é tag móvel; registrar isso vale mais que omitir.
@@ -102,16 +121,21 @@ class TestFromDict:
         original = BuildProvenance(
             tag="app:1.0",
             source=SourceDigests(
-                dockerfile="sha256:aaa",
-                context="sha256:bbb",
+                dockerfile="sha256:" + "a" * 64,
+                context="sha256:" + "b" * 64,
                 context_files=7,
-                base_images={"python:3.12-alpine": "sha256:ccc"},
+                base_images={"python:3.12-alpine": "sha256:" + "c" * 64},
                 git_revision="abc123",
                 git_dirty=True,
             ),
-            source_after=SourceDigests(dockerfile="sha256:aaa", context="sha256:bbb"),
+            source_after=SourceDigests(
+                dockerfile="sha256:" + "a" * 64,
+                context="sha256:" + "b" * 64,
+            ),
             artifact=ArtifactDigests(
-                image_id="sha256:ddd", repo_digest="sha256:eee", scanner="trivy"
+                image_id="sha256:" + "d" * 64,
+                repo_digest="sha256:" + "e" * 64,
+                scanner="trivy",
             ),
         )
 
@@ -127,12 +151,15 @@ class TestFromDict:
             {
                 "tag": "app:1.0",
                 "status": "VERIFIED",
-                "source": {"dockerfile_sha256": "sha256:aaa", "context_sha256": "sha256:bbb"},
-                "source_after_build": {
-                    "dockerfile_sha256": "sha256:zzz",
-                    "context_sha256": "sha256:bbb",
+                "source": {
+                    "dockerfile_sha256": "sha256:" + "a" * 64,
+                    "context_sha256": "sha256:" + "b" * 64,
                 },
-                "artifact": {"image_id": "sha256:ddd"},
+                "source_after_build": {
+                    "dockerfile_sha256": "sha256:" + "f" * 64,
+                    "context_sha256": "sha256:" + "b" * 64,
+                },
+                "artifact": {"image_id": "sha256:" + "d" * 64},
             }
         )
 

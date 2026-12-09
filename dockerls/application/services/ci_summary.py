@@ -105,6 +105,7 @@ def build_ci_summary(
         },
         confidence=summary.confidence,
         provenance={
+            "scan_status": summary.scan_status or None,
             "origin": summary.origin,
             "scanner": summary.scanner,
             "scanner_version": summary.scanner_version,

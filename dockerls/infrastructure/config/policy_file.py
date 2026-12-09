@@ -22,6 +22,8 @@ arquivo de política pode perfeitamente vir de um repositório que não é seu.
 
 from __future__ import annotations
 
+import os
+import stat
 from typing import TYPE_CHECKING, Any
 
 from dockerls.domain.value_objects.build_policy import (
@@ -29,7 +31,7 @@ from dockerls.domain.value_objects.build_policy import (
     BuildPolicy,
 )
 from dockerls.domain.value_objects.gate import GateSet, InvalidGateError
-from dockerls.utils.safe_yaml import UnsafeYAMLError, safe_load_yaml
+from dockerls.utils.safe_yaml import MAX_DOCUMENT_BYTES, UnsafeYAMLError, safe_load_yaml
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -58,18 +60,36 @@ class PolicyFileError(ValueError):
 def find_policy_file(context: Path) -> Path | None:
     """O arquivo de política do contexto de build, se houver um."""
     candidate = context / DEFAULT_POLICY_FILENAME
-    return candidate if candidate.is_file() else None
+    try:
+        candidate.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        # Preserve discovery failure for load_policy to report as a failed gate.
+        pass
+    return candidate
 
 
 def load_policy(path: Path) -> BuildPolicy:
     """Carrega a política declarada, ou levanta explicando o que está errado."""
     try:
-        raw = path.read_text(encoding="utf-8")
-    except OSError as e:
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode):
+            raise PolicyFileError(f"{path}: expected a regular policy file")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as handle:
+            current = os.fstat(handle.fileno())
+            if not stat.S_ISREG(current.st_mode) or not os.path.samestat(before, current):
+                raise PolicyFileError(f"{path}: policy file changed during open")
+            payload = handle.read(MAX_DOCUMENT_BYTES + 1)
+        if len(payload) > MAX_DOCUMENT_BYTES:
+            raise PolicyFileError(f"{path}: policy exceeds {MAX_DOCUMENT_BYTES} bytes")
+        raw = payload.decode("utf-8")
+    except (OSError, UnicodeError) as e:
         raise PolicyFileError(f"could not read {path}: {e}") from e
 
     try:
-        data = safe_load_yaml(raw, origin=str(path))
+        data = safe_load_yaml(raw, origin=str(path), include_source=False)
     except UnsafeYAMLError as e:
         raise PolicyFileError(f"{path}: {e}") from e
 
@@ -81,6 +101,8 @@ def load_policy(path: Path) -> BuildPolicy:
     if not isinstance(data, dict):
         raise PolicyFileError(f"{path}: the document must be a map of rules")
 
+    if not all(isinstance(key, str) for key in data):
+        raise PolicyFileError(f"{path}: rule names must be strings")
     desconhecidas = sorted(set(data) - _KNOWN_KEYS)
     if desconhecidas:
         raise PolicyFileError(

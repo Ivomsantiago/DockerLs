@@ -73,12 +73,10 @@ actually ran for the binary you ended up with:
 1. **SHA-256, always.** The archive is checked against the checksum line
    published in that release's `checksums.txt`. This runs for every
    install, unconditionally, and an install aborts if it fails.
-2. **Cosign keyless signature on `checksums.txt`, conditionally.** When
-   `cosign` is on `PATH` *and* the project is known to publish
-   `checksums.txt.sig`/`checksums.txt.pem` next to its `checksums.txt`,
-   `doctor` runs `cosign verify-blob` against a pinned signer identity and
-   OIDC issuer before trusting the checksum file at all — an invalid
-   signature aborts the install outright.
+2. **Cosign keyless signature on `checksums.txt` for Grype.** Install
+   Cosign first. DockerLs requires positive verification against the pinned
+   signer and issuer. Missing signature material or a failed or inconclusive
+   check blocks installation.
 
 That second check is currently confirmed only for **Grype**, whose own
 `install.sh` verifies its release the same way. **Trivy is not currently

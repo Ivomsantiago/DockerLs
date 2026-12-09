@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 
 from dockerls.integrations.registry.hardened import HardenedRepository
 from dockerls.utils.retry import DEFAULT_BACKOFF_BASE, DEFAULT_MAX_ATTEMPTS
+from dockerls.utils.validation import valid_repository_path
 
 if TYPE_CHECKING:
     from dockerls.domain.entities.image import DockerImage
@@ -72,12 +73,11 @@ class PrivateRegistryRepository(HardenedRepository):
         )
 
     def repositories_for(self, image_name: str) -> list[str]:
-        name = image_name.strip().strip("/")
-        if not name or ":" in name:
+        name = image_name.strip()
+        if not valid_repository_path(name):
             return []
-        if self.namespace:
-            return [f"{self.namespace}/{name}"]
-        return [name]
+        repository = f"{self.namespace}/{name}" if self.namespace else name
+        return [repository] if valid_repository_path(repository) else []
 
     def _build_image(self, repository: str, tag: str, payload: dict[str, Any]) -> DockerImage:
         # `is_official=False`: this is an organization's own image, not a

@@ -17,6 +17,7 @@ from dockerls.infrastructure.toolchain.db_metadata import (
 )
 from dockerls.integrations.engine.batch import EngineBatchScanner
 from dockerls.integrations.scan_errors import classify_scanner_error
+from dockerls.integrations.scan_report import InvalidScanReportError, trivy_results
 from dockerls.integrations.scan_target import (
     blocked_scan_result,
     blocked_target_reason,
@@ -401,7 +402,7 @@ class TrivyScanner(ScannerInterface):
                     error_message=str(e),
                     error_kind=ScanErrorKind.INVALID_OUTPUT,
                 )
-            except json.JSONDecodeError as e:
+            except (json.JSONDecodeError, InvalidScanReportError) as e:
                 logger.error(f"Trivy produced unparseable JSON for {safe_ref}: {e}")
                 return ScanResult(
                     image_reference=safe_ref,
@@ -446,7 +447,7 @@ class TrivyScanner(ScannerInterface):
         lists) a member that is not the dict shape expected.
         """
         vulns: list[Vulnerability] = []
-        for result in _safe_list(data.get("Results")):
+        for result in trivy_results(data):
             if not isinstance(result, dict):
                 continue
             # `Type` distingue pacote de SO ("alpine", "debian") de pacote de

@@ -134,6 +134,9 @@ def build(
         "--provenance",
         help="Archive the supply-chain record (input and output hashes) as JSON",
     ),
+    github_output: bool = typer.Option(
+        False, "--github-output", help="Emit the verified publishing subject to $GITHUB_OUTPUT"
+    ),
     production: bool = typer.Option(
         False,
         "--production",
@@ -290,6 +293,12 @@ def build(
         guard=build_host_guard(),
     )
 
+    if github_output and (interactive or not (push or target is not None) or not scan):
+        console.print(
+            "[red]--github-output requires a non-interactive build with scan and push.[/red]"
+        )
+        raise typer.Exit(EXIT_ERROR)
+
     # Criar request
     request = BuildImageRequest(
         context_path=path,
@@ -323,6 +332,17 @@ def build(
     else:
         with scan_status(f"Building {tag or path}..."):
             response = use_case.execute(request)
+
+    if github_output and response.success:
+        from dockerls.cli.commands.provenance_cmd import write_build_github_output
+
+        try:
+            if response.provenance is None:
+                raise ValueError("the publishing operation has no verified provenance")
+            write_build_github_output(response.provenance)
+        except (OSError, ValueError) as e:
+            console.print(f"[red]Cannot emit the attestation subject:[/red] {safe(str(e))}")
+            raise typer.Exit(EXIT_ERROR) from e
 
     signature = _sign_if_requested(response, sign=sign, publishing=publishing)
 

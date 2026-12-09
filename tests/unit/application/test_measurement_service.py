@@ -15,6 +15,7 @@ import pytest
 
 from dockerls.application.services.measurement import MeasurementService
 from dockerls.application.services.measurement_store import (
+    SCHEMA_VERSION,
     UNKNOWN_REVISION_TTL_SECONDS,
     MeasurementStore,
     MissReason,
@@ -304,7 +305,7 @@ class TestUntrustedCacheRows:
         cache, resolver, scanner = _world()
         await _service(scanner, resolver, cache).measure(_image())
         key = self._only_scan_key(cache)
-        cache.rows[key] = {"schema_version": 1, "layer": "scan", "digest": 12345}
+        cache.rows[key] = {"schema_version": SCHEMA_VERSION, "layer": "scan", "digest": 12345}
 
         result = await _service(scanner, resolver, cache).measure(_image())
 

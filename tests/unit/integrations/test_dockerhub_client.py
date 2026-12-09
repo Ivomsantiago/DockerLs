@@ -170,17 +170,20 @@ class TestRetryAfter:
         `reraise=True` so the original error reaches those handlers.
         """
         client = DockerHubClient()
-        resp_429 = _response(429, {}, headers={"Retry-After": "3"})
+        resp_429 = _response(429, {}, headers={"Retry-After": "999999"})
 
         with (
-            patch("httpx.AsyncClient.get", AsyncMock(return_value=resp_429)),
+            patch(
+                "dockerls.integrations.dockerhub.client.bounded_request",
+                AsyncMock(return_value=resp_429),
+            ),
             patch("asyncio.sleep", AsyncMock()) as mock_sleep,
         ):
             async with await client._get_client() as http_client:
                 with pytest.raises(httpx.HTTPError):
                     await client._get_json(http_client, "https://hub.docker.com/v2/x")
 
-        retry_after_calls = [c for c in mock_sleep.await_args_list if c.args == (3.0,)]
+        retry_after_calls = [c for c in mock_sleep.await_args_list if c.args == (5.0,)]
         assert len(retry_after_calls) >= 1
 
     @pytest.mark.asyncio
@@ -191,7 +194,10 @@ class TestRetryAfter:
         resp_429 = _response(429, {}, headers={"Retry-After": "1"})
 
         with (
-            patch("httpx.AsyncClient.get", AsyncMock(return_value=resp_429)),
+            patch(
+                "dockerls.integrations.dockerhub.client.bounded_request",
+                AsyncMock(return_value=resp_429),
+            ),
             patch("asyncio.sleep", AsyncMock()),
         ):
             tags = await client.search_tags("node", limit=5)
@@ -204,7 +210,10 @@ class TestRetryAfter:
         resp_429 = _response(429, {}, headers={"Retry-After": "1"})
 
         with (
-            patch("httpx.AsyncClient.get", AsyncMock(return_value=resp_429)),
+            patch(
+                "dockerls.integrations.dockerhub.client.bounded_request",
+                AsyncMock(return_value=resp_429),
+            ),
             patch("asyncio.sleep", AsyncMock()),
         ):
             # Unknown, never False: a rate limit is not evidence of absence.

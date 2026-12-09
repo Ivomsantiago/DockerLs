@@ -27,7 +27,7 @@ from rich.console import Console
 from dockerls.cli.options import OutputFormat, parse_output_format
 from dockerls.cli.text import safe
 from dockerls.domain.value_objects.tristate import Tristate
-from dockerls.exit_codes import EXIT_ERROR, EXIT_OK, EXIT_POLICY
+from dockerls.exit_codes import EXIT_ERROR, EXIT_OK, EXIT_PARTIAL_RESULT, EXIT_POLICY
 
 if TYPE_CHECKING:
     from dockerls.domain.value_objects.fleet import FleetReport
@@ -99,7 +99,15 @@ def fleet(
     # Reprova quando há violação: é o que torna a varredura utilizável como
     # portão de um repositório-guarda-chuva. Sem política declarada não há o
     # que reprovar, e o silêncio aqui não é conformidade.
-    raise typer.Exit(EXIT_POLICY if report.total_violations else EXIT_OK)
+    if report.total_violations:
+        raise typer.Exit(EXIT_POLICY)
+    if declared is not None and (
+        report.truncated
+        or report.unreadable_paths
+        or any(not entry.readable for entry in report.entries)
+    ):
+        raise typer.Exit(EXIT_PARTIAL_RESULT)
+    raise typer.Exit(EXIT_OK)
 
 
 def _render(report: FleetReport, *, limit: int) -> None:

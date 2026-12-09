@@ -468,14 +468,14 @@ class TestRegistryPullQuotaIsSpentCarefully:
 
         def handler(request: httpx.Request) -> httpx.Response:
             nonlocal token_requests, manifests
-            if request.url.host == "auth.example":
+            if request.url.path == "/token":
                 token_requests += 1
                 return httpx.Response(200, json={"token": "T"})
             if request.headers.get("Authorization") != "Bearer T":
                 return httpx.Response(
                     401,
                     headers={
-                        "WWW-Authenticate": 'Bearer realm="https://auth.example/token",service="r"'
+                        "WWW-Authenticate": 'Bearer realm="https://registry.example/token",service="r"'
                     },
                 )
             manifests += 1

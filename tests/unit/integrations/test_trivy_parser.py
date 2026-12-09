@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from dockerls.domain.entities.scan_result import ScanStatus
+from dockerls.integrations.scan_report import InvalidScanReportError
 from dockerls.integrations.trivy.scanner import TrivyScanner
 
 
@@ -76,11 +77,11 @@ class TestTrivyParserIsNullSafe:
         result = scanner._parse_results("node:22-alpine", data)
         assert result.vulnerabilities[0].severity.value == "UNKNOWN"
 
-    def test_null_vulnerability_id_does_not_raise(self):
+    def test_null_vulnerability_id_is_rejected(self):
         scanner = TrivyScanner()
         data = {"Results": [{"Vulnerabilities": [{"VulnerabilityID": None, "Severity": "LOW"}]}]}
-        result = scanner._parse_results("node:22-alpine", data)
-        assert result.vulnerabilities[0].cve_id == ""
+        with pytest.raises(InvalidScanReportError):
+            scanner._parse_results("node:22-alpine", data)
 
     def test_null_pkg_name_does_not_raise(self):
         scanner = TrivyScanner()
@@ -98,27 +99,27 @@ class TestTrivyParserIsNullSafe:
         result = scanner._parse_results("node:22-alpine", data)
         assert result.total_count == 0
 
-    def test_null_results_list_does_not_raise(self):
+    def test_null_results_list_is_rejected(self):
         scanner = TrivyScanner()
-        result = scanner._parse_results("node:22-alpine", {"Results": None})
-        assert result.total_count == 0
+        with pytest.raises(InvalidScanReportError):
+            scanner._parse_results("node:22-alpine", {"Results": None})
 
-    def test_missing_results_key_does_not_raise(self):
+    def test_missing_results_key_is_rejected(self):
         scanner = TrivyScanner()
-        result = scanner._parse_results("node:22-alpine", {})
-        assert result.total_count == 0
+        with pytest.raises(InvalidScanReportError):
+            scanner._parse_results("node:22-alpine", {})
 
-    def test_a_result_entry_that_is_not_a_dict_is_skipped(self):
+    def test_a_result_entry_that_is_not_a_dict_is_rejected(self):
         scanner = TrivyScanner()
         data = {"Results": ["not-a-dict", {"Vulnerabilities": [{"VulnerabilityID": "CVE-1"}]}]}
-        result = scanner._parse_results("node:22-alpine", data)
-        assert result.total_count == 1
+        with pytest.raises(InvalidScanReportError):
+            scanner._parse_results("node:22-alpine", data)
 
-    def test_a_vulnerability_entry_that_is_not_a_dict_is_skipped(self):
+    def test_a_vulnerability_entry_that_is_not_a_dict_is_rejected(self):
         scanner = TrivyScanner()
         data = {"Results": [{"Vulnerabilities": ["not-a-dict", {"VulnerabilityID": "CVE-1"}]}]}
-        result = scanner._parse_results("node:22-alpine", data)
-        assert result.total_count == 1
+        with pytest.raises(InvalidScanReportError):
+            scanner._parse_results("node:22-alpine", data)
 
 
 class _FakeProc:

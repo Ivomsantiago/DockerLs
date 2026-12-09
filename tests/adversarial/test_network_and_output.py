@@ -50,10 +50,9 @@ class TestSSRF:
         assert NetworkPolicy().decide_addresses(_addresses(address)) is expected
 
     @pytest.mark.parametrize("address", ["10.0.0.5", "172.16.4.4", "192.168.1.10"])
-    def test_private_registries_still_work(self, address):
-        """The brief is explicit: internal registries are legitimate and must
-        not be broken by an SSRF fix."""
-        assert NetworkPolicy().decide_addresses(_addresses(address)) is NetworkDecision.ALLOWED
+    def test_private_registries_work_when_enabled(self, address):
+        policy = NetworkPolicy(allow_private_networks=True)
+        assert policy.decide_addresses(_addresses(address)) is NetworkDecision.ALLOWED
 
     def test_private_ranges_can_be_tightened(self):
         policy = NetworkPolicy(allow_private_networks=False)

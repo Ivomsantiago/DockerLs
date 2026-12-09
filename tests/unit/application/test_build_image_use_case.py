@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -339,7 +340,9 @@ class TestBuildImageUseCase:
         ):
             mock_scan.return_value = ScanResult(critical=2, high=0, medium=5, low=10)
             mock_build.return_value = BuildResult(
-                success=True, image_tag="test:latest", image_sha256="sha256:abc123"
+                success=True,
+                image_tag="test:latest",
+                image_sha256="sha256:" + "a" * 64,
             )
 
             response = use_case.execute(
@@ -465,7 +468,7 @@ class TestBuildImageUseCase:
             build=BuildResult(
                 success=True,
                 image_tag="test:latest",
-                image_sha256="sha256:abc123",
+                image_sha256="sha256:" + "a" * 64,
                 build_time_seconds=45.0,
             ),
             scan=ScanResult(critical=0, high=0, medium=2, low=5),
@@ -561,7 +564,7 @@ class TestDockerBuildInvocation:
     def _run(self, use_case, options, **kwargs):
         with (
             patch("dockerls.application.use_cases.build_image.resolve_executable") as resolve,
-            patch("dockerls.application.use_cases.build_image.subprocess.run") as run,
+            patch("dockerls.application.use_cases.build_image.run_capture_text") as run,
             patch.object(use_case, "_get_image_info", return_value={}),
         ):
             resolve.side_effect = lambda name: f"/usr/bin/{name}"
@@ -582,7 +585,7 @@ class TestDockerBuildInvocation:
         assert argv[0] == "/usr/bin/docker"
         assert argv[1] == "build"
         assert argv[argv.index("-t") + 1] == "app:1.0"
-        assert argv[argv.index("-f") + 1] == "Dockerfile"
+        assert Path(argv[argv.index("-f") + 1]) == Path("./ctx").absolute() / "Dockerfile"
         assert argv[-1] == "./ctx"
 
     def test_forwards_build_args_labels_and_no_cache(self, bare_use_case):
@@ -620,7 +623,7 @@ class TestDockerBuildInvocation:
         secret = "dckr_pat_AbCdEf123456789xyz"
         with (
             patch("dockerls.application.use_cases.build_image.resolve_executable") as resolve,
-            patch("dockerls.application.use_cases.build_image.subprocess.run") as run,
+            patch("dockerls.application.use_cases.build_image.run_capture_text") as run,
         ):
             resolve.return_value = "/usr/bin/docker"
             run.return_value = _CompletedProcess(
@@ -641,7 +644,7 @@ class TestDockerBuildInvocation:
 
         with (
             patch("dockerls.application.use_cases.build_image.resolve_executable") as resolve,
-            patch("dockerls.application.use_cases.build_image.subprocess.run") as run,
+            patch("dockerls.application.use_cases.build_image.run_capture_text") as run,
         ):
             resolve.return_value = "/usr/bin/docker"
             run.return_value = _CompletedProcess(
@@ -659,7 +662,7 @@ class TestDockerBuildInvocation:
     def test_non_zero_exit_is_a_failure_carrying_stderr(self, bare_use_case):
         with (
             patch("dockerls.application.use_cases.build_image.resolve_executable") as resolve,
-            patch("dockerls.application.use_cases.build_image.subprocess.run") as run,
+            patch("dockerls.application.use_cases.build_image.run_capture_text") as run,
         ):
             resolve.side_effect = lambda name: f"/usr/bin/{name}"
             run.return_value = _CompletedProcess(returncode=1, stderr="no such file")
@@ -683,7 +686,7 @@ class TestDockerBuildInvocation:
     def test_timeout_is_reported_as_such(self, bare_use_case):
         with (
             patch("dockerls.application.use_cases.build_image.resolve_executable") as resolve,
-            patch("dockerls.application.use_cases.build_image.subprocess.run") as run,
+            patch("dockerls.application.use_cases.build_image.run_capture_text") as run,
         ):
             resolve.side_effect = lambda name: f"/usr/bin/{name}"
             run.side_effect = subprocess.TimeoutExpired(cmd="docker", timeout=3600)
@@ -702,7 +705,7 @@ class TestScanParsing:
     def test_counts_each_severity_and_the_fixable_ones(self, bare_use_case):
         with (
             patch("dockerls.application.use_cases.build_image.resolve_executable") as resolve,
-            patch("dockerls.application.use_cases.build_image.subprocess.run") as run,
+            patch("dockerls.application.use_cases.build_image.run_capture_text") as run,
         ):
             resolve.side_effect = lambda name: f"/usr/bin/{name}"
             run.return_value = _CompletedProcess(returncode=0, stdout=TRIVY_OUTPUT)
@@ -754,7 +757,7 @@ class TestScanParsing:
             patch(
                 "dockerls.application.use_cases.build_image.resolve_executable", side_effect=resolve
             ),
-            patch("dockerls.application.use_cases.build_image.subprocess.run") as run,
+            patch("dockerls.application.use_cases.build_image.run_capture_text") as run,
         ):
             run.return_value = _CompletedProcess(returncode=0, stdout=grype_output)
             scan = bare_use_case._scan_image("app:1.0")
@@ -777,7 +780,7 @@ class TestScanParsing:
             patch(
                 "dockerls.application.use_cases.build_image.resolve_executable", side_effect=resolve
             ),
-            patch("dockerls.application.use_cases.build_image.subprocess.run") as run,
+            patch("dockerls.application.use_cases.build_image.run_capture_text") as run,
         ):
             run.return_value = _CompletedProcess(returncode=0, stdout='{"matches": []}')
             scan = bare_use_case._scan_image("app:1.0")
@@ -793,7 +796,7 @@ class TestScanParsing:
     def test_malformed_scanner_output_does_not_raise(self, bare_use_case):
         with (
             patch("dockerls.application.use_cases.build_image.resolve_executable") as resolve,
-            patch("dockerls.application.use_cases.build_image.subprocess.run") as run,
+            patch("dockerls.application.use_cases.build_image.run_capture_text") as run,
         ):
             resolve.side_effect = lambda name: f"/usr/bin/{name}"
             run.return_value = _CompletedProcess(returncode=0, stdout="not json")
@@ -819,7 +822,7 @@ class TestScanTargetIsGuarded:
     def test_a_link_local_target_is_never_handed_to_the_scanner(self, guarded_use_case):
         with (
             patch("dockerls.application.use_cases.build_image.resolve_executable") as resolve,
-            patch("dockerls.application.use_cases.build_image.subprocess.run") as run,
+            patch("dockerls.application.use_cases.build_image.run_capture_text") as run,
         ):
             resolve.side_effect = lambda name: f"/usr/bin/{name}"
             result = guarded_use_case._scan_image("169.254.169.254/latest:v1")
@@ -830,7 +833,7 @@ class TestScanTargetIsGuarded:
     def test_a_loopback_registry_target_is_blocked(self, guarded_use_case):
         with (
             patch("dockerls.application.use_cases.build_image.resolve_executable") as resolve,
-            patch("dockerls.application.use_cases.build_image.subprocess.run") as run,
+            patch("dockerls.application.use_cases.build_image.run_capture_text") as run,
         ):
             resolve.side_effect = lambda name: f"/usr/bin/{name}"
             result = guarded_use_case._scan_image("127.0.0.1:5000/evil:1")
@@ -841,7 +844,7 @@ class TestScanTargetIsGuarded:
     def test_a_public_registry_target_is_still_scanned(self, guarded_use_case):
         with (
             patch("dockerls.application.use_cases.build_image.resolve_executable") as resolve,
-            patch("dockerls.application.use_cases.build_image.subprocess.run") as run,
+            patch("dockerls.application.use_cases.build_image.run_capture_text") as run,
         ):
             resolve.side_effect = lambda name: f"/usr/bin/{name}"
             run.return_value = _CompletedProcess(returncode=0, stdout=TRIVY_OUTPUT)
@@ -856,7 +859,7 @@ class TestScanTargetIsGuarded:
         caller that has not opted in."""
         with (
             patch("dockerls.application.use_cases.build_image.resolve_executable") as resolve,
-            patch("dockerls.application.use_cases.build_image.subprocess.run") as run,
+            patch("dockerls.application.use_cases.build_image.run_capture_text") as run,
         ):
             resolve.side_effect = lambda name: f"/usr/bin/{name}"
             run.return_value = _CompletedProcess(returncode=0, stdout=TRIVY_OUTPUT)
@@ -868,7 +871,7 @@ class TestScanTargetIsGuarded:
     def test_an_invalid_reference_is_refused_before_it_reaches_the_scanner(self, bare_use_case):
         with (
             patch("dockerls.application.use_cases.build_image.resolve_executable") as resolve,
-            patch("dockerls.application.use_cases.build_image.subprocess.run") as run,
+            patch("dockerls.application.use_cases.build_image.run_capture_text") as run,
         ):
             resolve.side_effect = lambda name: f"/usr/bin/{name}"
             result = bare_use_case._scan_image("--offline-scan")
@@ -909,16 +912,24 @@ class TestFailOnThreshold:
 
 class TestImageInfo:
     def test_parses_docker_inspect_output(self, bare_use_case):
-        payload = json.dumps([{"Id": "sha256:abc", "Size": 1234, "RootFS": {"Layers": ["a", "b"]}}])
+        payload = json.dumps(
+            [
+                {
+                    "Id": "sha256:" + "a" * 64,
+                    "Size": 1234,
+                    "RootFS": {"Layers": ["a", "b"]},
+                }
+            ]
+        )
         with (
             patch("dockerls.application.use_cases.build_image.resolve_executable") as resolve,
-            patch("dockerls.application.use_cases.build_image.subprocess.run") as run,
+            patch("dockerls.application.use_cases.build_image.run_capture_text") as run,
         ):
             resolve.side_effect = lambda name: f"/usr/bin/{name}"
             run.return_value = _CompletedProcess(returncode=0, stdout=payload)
             info = bare_use_case._get_image_info("app:1.0")
 
-        assert info["Id"] == "sha256:abc"
+        assert info["Id"] == "sha256:" + "a" * 64
 
     def test_missing_docker_degrades_to_empty_info(self, bare_use_case):
         with patch("dockerls.application.use_cases.build_image.resolve_executable") as resolve:
@@ -1074,13 +1085,17 @@ class TestPushRefusesABrokenChain:
     def _use_case(self, tmp_path, digests):
         (tmp_path / "Dockerfile").write_text("FROM python:3.12-alpine\nUSER 1001\n")
         use_case = BuildImageUseCase(DockerfileValidator(), HardeningTemplates())
-        use_case._digest_source = MagicMock(side_effect=digests)
+        use_case._digest_source = MagicMock(side_effect=[*digests, digests[-1]])
         use_case._build_image = MagicMock(
-            return_value=BuildResult(success=True, image_tag="app:1.0", image_sha256="sha256:cc")
+            return_value=BuildResult(
+                success=True,
+                image_tag="app:1.0",
+                image_sha256="sha256:" + "c" * 64,
+            )
         )
         use_case._scan_image = MagicMock(return_value=None)
         use_case._get_image_info = MagicMock(return_value={})
-        use_case._push_image = MagicMock(return_value=None)
+        use_case._push_image = MagicMock(return_value=("sha256:" + "d" * 64, None))
         return use_case
 
     def _request(self, tmp_path):
@@ -1095,19 +1110,28 @@ class TestPushRefusesABrokenChain:
 
     def test_a_changed_input_blocks_the_push(self, tmp_path):
         changed = [
-            SourceDigests(dockerfile="sha256:aa", context="sha256:bb"),
-            SourceDigests(dockerfile="sha256:OUTRO", context="sha256:bb"),
+            SourceDigests(
+                dockerfile="sha256:" + "a" * 64,
+                context="sha256:" + "b" * 64,
+            ),
+            SourceDigests(
+                dockerfile="sha256:" + "f" * 64,
+                context="sha256:" + "b" * 64,
+            ),
         ]
         use_case = self._use_case(tmp_path, changed)
         response = use_case.execute(self._request(tmp_path))
 
         assert response.success is False
         assert response.exit_code == EXIT_POLICY
-        assert "does not correspond to the input" in (response.error or "")
+        assert "build input changed" in (response.error or "")
         use_case._push_image.assert_not_called()
 
     def test_a_stable_input_publishes_normally(self, tmp_path):
-        stable = SourceDigests(dockerfile="sha256:aa", context="sha256:bb")
+        stable = SourceDigests(
+            dockerfile="sha256:" + "a" * 64,
+            context="sha256:" + "b" * 64,
+        )
         use_case = self._use_case(tmp_path, [stable, stable])
         response = use_case.execute(self._request(tmp_path))
 
@@ -1170,7 +1194,9 @@ class TestPolicyGate:
 
         with patch.object(use_case, "_build_image") as mock_build:
             mock_build.return_value = BuildResult(
-                success=True, image_tag="test:latest", image_sha256="sha256:abc"
+                success=True,
+                image_tag="test:latest",
+                image_sha256="sha256:" + "a" * 64,
             )
             response = use_case.execute(
                 BuildImageRequest(
@@ -1195,7 +1221,9 @@ class TestPolicyGate:
         ):
             mock_scan.return_value = ScanResult(critical=3, high=0, medium=0, low=0)
             mock_build.return_value = BuildResult(
-                success=True, image_tag="test:latest", image_sha256="sha256:abc"
+                success=True,
+                image_tag="test:latest",
+                image_sha256="sha256:" + "a" * 64,
             )
             response = use_case.execute(
                 BuildImageRequest(
@@ -1219,7 +1247,9 @@ class TestPolicyGate:
         ):
             mock_scan.return_value = ScanResult(critical=0, high=1, medium=0, low=0)
             mock_build.return_value = BuildResult(
-                success=True, image_tag="test:latest", image_sha256="sha256:abc"
+                success=True,
+                image_tag="test:latest",
+                image_sha256="sha256:" + "a" * 64,
             )
             response = use_case.execute(
                 BuildImageRequest(
@@ -1241,7 +1271,9 @@ class TestPolicyGate:
             patch.object(use_case, "_push_image") as mock_push,
         ):
             mock_build.return_value = BuildResult(
-                success=True, image_tag="test:latest", image_sha256="sha256:abc"
+                success=True,
+                image_tag="test:latest",
+                image_sha256="sha256:" + "a" * 64,
             )
             response = use_case.execute(
                 BuildImageRequest(
@@ -1261,7 +1293,9 @@ class TestPolicyGate:
 
         with patch.object(use_case, "_build_image") as mock_build:
             mock_build.return_value = BuildResult(
-                success=True, image_tag="test:latest", image_sha256="sha256:abc"
+                success=True,
+                image_tag="test:latest",
+                image_sha256="sha256:" + "a" * 64,
             )
             response = use_case.execute(
                 BuildImageRequest(
@@ -1279,7 +1313,9 @@ class TestPolicyGate:
     def test_sem_politica_nada_muda(self, use_case, context):
         with patch.object(use_case, "_build_image") as mock_build:
             mock_build.return_value = BuildResult(
-                success=True, image_tag="test:latest", image_sha256="sha256:abc"
+                success=True,
+                image_tag="test:latest",
+                image_sha256="sha256:" + "a" * 64,
             )
             response = use_case.execute(
                 BuildImageRequest(context_path=str(context), tag="test:latest", scan=False)
@@ -1307,7 +1343,9 @@ class TestPolicyGate:
     def _run(self, use_case, context, policy):
         with patch.object(use_case, "_build_image") as mock_build:
             mock_build.return_value = BuildResult(
-                success=True, image_tag="test:latest", image_sha256="sha256:abc"
+                success=True,
+                image_tag="test:latest",
+                image_sha256="sha256:" + "a" * 64,
             )
             return use_case.execute(
                 BuildImageRequest(
@@ -1378,13 +1416,15 @@ class TestAttribution:
         )
 
     def _run(self, use_case, context, built, base, *, attribute=True):
-        scans = {"test:latest": built, "node:22-alpine": base}
+        scans = {"sha256:" + "a" * 64: built, "node:22-alpine": base}
         with (
             patch.object(use_case, "_build_image") as mock_build,
             patch.object(use_case, "_scan_image", side_effect=lambda tag: scans.get(tag)),
         ):
             mock_build.return_value = BuildResult(
-                success=True, image_tag="test:latest", image_sha256="sha256:abc"
+                success=True,
+                image_tag="test:latest",
+                image_sha256="sha256:" + "a" * 64,
             )
             return use_case.execute(
                 BuildImageRequest(
@@ -1569,13 +1609,15 @@ class TestGateOriginHint:
         )
 
     def _run(self, use_case, context, built, base, *, attribute=True):
-        scans = {"test:latest": built, "node:22-alpine": base}
+        scans = {"sha256:" + "a" * 64: built, "node:22-alpine": base}
         with (
             patch.object(use_case, "_build_image") as mock_build,
             patch.object(use_case, "_scan_image", side_effect=lambda tag: scans.get(tag)),
         ):
             mock_build.return_value = BuildResult(
-                success=True, image_tag="test:latest", image_sha256="sha256:abc"
+                success=True,
+                image_tag="test:latest",
+                image_sha256="sha256:" + "a" * 64,
             )
             return use_case.execute(
                 BuildImageRequest(
@@ -1621,7 +1663,7 @@ class TestGateOriginHint:
         seria pagar minutos por nada."""
         built = self._scan(("CVE-1", "openssl", ""), critical=1)
         base = self._scan(("CVE-1", "openssl", ""), critical=1)
-        scans = {"test:latest": built, "node:22-alpine": base}
+        scans = {"sha256:" + "a" * 64: built, "node:22-alpine": base}
 
         with (
             patch.object(use_case, "_build_image") as mock_build,
@@ -1630,7 +1672,9 @@ class TestGateOriginHint:
             ) as mock_scan,
         ):
             mock_build.return_value = BuildResult(
-                success=True, image_tag="test:latest", image_sha256="sha256:abc"
+                success=True,
+                image_tag="test:latest",
+                image_sha256="sha256:" + "a" * 64,
             )
             use_case.execute(
                 BuildImageRequest(

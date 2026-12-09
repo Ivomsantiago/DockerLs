@@ -19,6 +19,8 @@ Cada ação sai do dado, nunca de um palpite:
 
 from __future__ import annotations
 
+import re
+import shlex
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -51,10 +53,9 @@ _OS_UPGRADE = (
 # Ecossistema de linguagem -> como atualizar um pacote nomeado.
 _LANG_UPGRADE = {
     "npm": "npm install -g {packages}",
-    "yarn": "yarn global upgrade {packages}",
     "pip": "pip install --no-cache-dir --upgrade {packages}",
     "gem": "gem update {packages}",
-    "composer": "composer global update {packages}",
+    "composer": "composer global require {packages}",
 }
 
 _LANG_MARKERS = {
@@ -63,6 +64,17 @@ _LANG_MARKERS = {
     "gem": ("gem", "gemspec", "ruby"),
     "composer": ("composer", "php"),
 }
+
+_PACKAGE_NAMES = {
+    "npm": re.compile(r"(?:@[a-zA-Z0-9][a-zA-Z0-9._-]*/)?[a-zA-Z0-9][a-zA-Z0-9._-]*"),
+    "pip": re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]*"),
+    "gem": re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]*"),
+    "composer": re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]*/[a-zA-Z0-9][a-zA-Z0-9._-]*"),
+}
+_VERSION = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9.!+_-]{0,127}")
+_ADVISORY_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}")
+_VERSION_SEPARATOR = {"npm": "@", "pip": "==", "gem": ":", "composer": ":"}
+
 
 _NPM_BUNDLE_MARKERS = ("node_modules/npm", "/npm/")
 
@@ -200,18 +212,19 @@ def build_remediation_plan(analysis: ImageAnalysis) -> RemediationPlan:
     by_ecosystem: dict[str, list[Vulnerability]] = {}
     for vuln in lang_fixable:
         ecosystem = _ecosystem_of(vuln)
-        if ecosystem in _LANG_UPGRADE:
-            by_ecosystem.setdefault(str(ecosystem), []).append(vuln)
+        if (
+            ecosystem is not None
+            and _PACKAGE_NAMES[ecosystem].fullmatch(vuln.package_name)
+            and _VERSION.fullmatch(vuln.fixed_version)
+        ):
+            by_ecosystem.setdefault(ecosystem, []).append(vuln)
 
     for ecosystem, items in sorted(by_ecosystem.items()):
-        # Pin ao alvo corrigido, não um upgrade cego: é o dado que o scanner
-        # já entregou, e vale mais que "atualize tudo e torça".
-        pinned = sorted({f"{v.package_name}@{v.fixed_version}" for v in items if v.package_name})
-        if not pinned:
-            continue
+        separator = _VERSION_SEPARATOR[ecosystem]
+        pinned = sorted(
+            {shlex.quote(f"{v.package_name}{separator}{v.fixed_version}") for v in items}
+        )
         template = _LANG_UPGRADE[ecosystem]
-        if ecosystem in ("pip", "gem", "composer"):
-            pinned = [p.replace("@", "==" if ecosystem == "pip" else ":") for p in pinned]
         ids = tuple(v.cve_id for v in items)
         plan.actions.append(
             RemediationAction(
@@ -287,7 +300,9 @@ def render_dockerfile_patch(plan: RemediationPlan) -> str:
     if plan.unresolved:
         lines.append(f"# {len(plan.unresolved)} finding(s) remain with no published fix:")
         for cve in plan.unresolved[:20]:
-            lines.append(f"#   {cve}")
+            lines.append(
+                f"#   {cve}" if _ADVISORY_ID.fullmatch(cve) else "#   (invalid advisory ID)"
+            )
         if len(plan.unresolved) > 20:
             lines.append(f"#   ... and {len(plan.unresolved) - 20} more")
         lines.append("")

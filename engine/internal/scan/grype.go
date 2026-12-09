@@ -2,6 +2,7 @@ package scan
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"github.com/Ivomsantiago/dockerls/engine/internal/protocol"
@@ -48,7 +49,7 @@ type grypeArtifact struct {
 
 type grypeMatch struct {
 	Vulnerability grypeVulnerability `json:"vulnerability"`
-	Artifact      grypeArtifact      `json:"artifact"`
+	Artifact      *grypeArtifact     `json:"artifact"`
 }
 
 type grypeDistro struct {
@@ -57,8 +58,9 @@ type grypeDistro struct {
 }
 
 type grypeReport struct {
-	Matches []grypeMatch `json:"matches"`
-	Distro  grypeDistro  `json:"distro"`
+	Descriptor json.RawMessage `json:"descriptor"`
+	Matches    []grypeMatch    `json:"matches"`
+	Distro     grypeDistro     `json:"distro"`
 }
 
 // ParseGrype converte o relatório do Grype no resultado do domínio.
@@ -74,9 +76,22 @@ func ParseGrype(imageRef string, raw []byte, timestamp string) (protocol.Result,
 		return protocol.Result{}, err
 	}
 
+	if report.Matches == nil {
+		return protocol.Result{}, errors.New("Grype matches array is missing")
+	}
+	if report.Descriptor != nil {
+		var descriptor struct{ Name string }
+		if err := json.Unmarshal(report.Descriptor, &descriptor); err != nil || descriptor.Name != "grype" {
+			return protocol.Result{}, errors.New("invalid Grype descriptor")
+		}
+	}
+
 	vulns := make([]protocol.Vulnerability, 0, len(report.Matches))
 	for _, match := range report.Matches {
 		v := match.Vulnerability
+		if strings.TrimSpace(v.ID) == "" || match.Artifact == nil {
+			return protocol.Result{}, errors.New("Grype match lacks vulnerability or artifact data")
+		}
 		severity := strings.ToUpper(v.Severity)
 		if severity == "NEGLIGIBLE" {
 			severity = "LOW"

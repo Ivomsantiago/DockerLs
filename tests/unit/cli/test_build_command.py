@@ -911,14 +911,14 @@ class TestSignFlag:
             SourceDigests,
         )
 
-        source = SourceDigests(dockerfile="sha256:aa", context="sha256:bb")
+        source = SourceDigests(dockerfile="sha256:" + "a" * 64, context="sha256:" + "b" * 64)
         depois = source if verified else SourceDigests(dockerfile="sha256:zz")
         return BuildProvenance(
             tag="reg.io/app:1.0",
             source=source,
             source_after=depois,
             artifact=ArtifactDigests(
-                image_id="sha256:local",
+                image_id="sha256:" + "c" * 64,
                 repo_digest=repo_digest,
                 published_reference="reg.io/app:1.0",
             ),

@@ -64,7 +64,7 @@ if TYPE_CHECKING:
     from dockerls.domain.value_objects.measured_identity import ResolvedIdentity
 
 #: Bump when the *meaning* of a stored record changes.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 #: How long a raw scan stays reusable while its database revision is known
 #: and unchanged. The revision, not the clock, is the real invalidator; this

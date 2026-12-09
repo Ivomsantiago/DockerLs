@@ -32,12 +32,12 @@ def guard_resolving(monkeypatch):
     a resolução falsa valendo para a suíte inteira.
     """
 
-    def build(mapping: dict[str, list[str]]) -> HostGuard:
+    def build(mapping: dict[str, list[str]], policy: NetworkPolicy | None = None) -> HostGuard:
         def fake_resolve(hostname: str):
             return [ipaddress.ip_address(a) for a in mapping.get(hostname, [])]
 
         monkeypatch.setattr("dockerls.infrastructure.network.host_guard._resolve", fake_resolve)
-        return HostGuard(NetworkPolicy())
+        return HostGuard(policy or NetworkPolicy())
 
     return build
 
@@ -114,7 +114,10 @@ class TestScannersHonourThePolicy:
     async def test_a_private_registry_is_still_scannable(self, guard_resolving):
         # O contrário do ataque: registries internos em RFC1918 são
         # infraestrutura legítima e continuam passando.
-        guard = guard_resolving({"registry.internal": ["10.0.0.5"]})
+        guard = guard_resolving(
+            {"registry.internal": ["10.0.0.5"]},
+            NetworkPolicy(allowed_hosts=frozenset({"registry.internal:5000"})),
+        )
         scanner = TrivyScanner(guard=guard)
         with patch(
             "dockerls.integrations.trivy.scanner.run_capture",

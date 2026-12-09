@@ -9,13 +9,19 @@ from typing import TYPE_CHECKING, Any
 import httpx
 from loguru import logger
 
-from dockerls.infrastructure.network.guarded_client import guarded_async_client
+from dockerls.infrastructure.network.guarded_client import (
+    BodyTooLargeError,
+    bounded_request,
+    guarded_async_client,
+    origin,
+)
 from dockerls.utils.rate_limit import CircuitBreaker, CircuitOpenError, RateLimiter
 from dockerls.utils.retry import (
     DEFAULT_BACKOFF_BASE,
     DEFAULT_MAX_ATTEMPTS,
     retry_policy,
 )
+from dockerls.utils.validation import valid_repository_path
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -95,59 +101,30 @@ def parse_www_authenticate(header: str) -> tuple[str, dict[str, str]]:
 
 
 def is_fetchable_realm(realm: str) -> bool:
-    """Whether a `WWW-Authenticate` realm is a URL we will actually fetch.
-
-    Requires an absolute http/https URL with a host. That rules out
-    `file://`, `gopher://` and the schemeless forms; *where* the host may be
-    is the network policy's business, enforced per hop by the guarded
-    client, and is deliberately not re-decided here.
-    """
     try:
         url = httpx.URL(realm)
     except (httpx.InvalidURL, ValueError, TypeError, UnicodeError):
         return False
-    return url.scheme in ("http", "https") and bool(url.host)
+    return url.scheme == "https" and bool(url.host) and not url.userinfo and not url.fragment
 
 
-#: Token services that legitimately live on another host than the registry
-#: they serve. Everything else must be on the registry's own host or below it.
 _AUTH_HOSTS: dict[str, frozenset[str]] = {
     "registry-1.docker.io": frozenset({"auth.docker.io"}),
     "index.docker.io": frozenset({"auth.docker.io"}),
     "docker.io": frozenset({"auth.docker.io"}),
 }
 
-_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
-
 
 def credentials_allowed(registry_host: str, realm: str) -> bool:
-    """Whether the registry's credentials may be sent to `realm`.
-
-    The realm is chosen by whoever answered the 401. Sending the user's
-    password to it unconditionally hands that password to any host a
-    registry -- or a machine in the middle of a plain-http hop -- names. The
-    credentials go only over https (plain http only to a local registry) and
-    only to the registry's own host, a subdomain of it, or the token service
-    that registry is known to delegate to. An anonymous token request is
-    still made otherwise: it discloses nothing.
-    """
-    try:
-        url = httpx.URL(realm)
-    except (httpx.InvalidURL, ValueError, TypeError, UnicodeError):
+    """Match the HTTPS registry origin or a vendor-pinned token origin."""
+    if not is_fetchable_realm(realm):
         return False
-    realm_host = (url.host or "").lower().rstrip(".")
-    host = (
-        registry_host.lower().rsplit(":", 1)[0]
-        if registry_host.count(":") == 1
-        else (registry_host.lower())
-    )
-    host = host.rstrip(".")
-    if url.scheme != "https" and not (url.scheme == "http" and realm_host in _LOCAL_HOSTS):
-        return False
-    return (
-        realm_host == host
-        or realm_host.endswith(f".{host}")
-        or realm_host in _AUTH_HOSTS.get(host, frozenset())
+    url = httpx.URL(realm)
+    registry = httpx.URL(f"https://{registry_host}")
+    return origin(url) == origin(registry) or (
+        registry.port is None
+        and url.port is None
+        and url.host in _AUTH_HOSTS.get(registry.host, frozenset())
     )
 
 
@@ -240,7 +217,7 @@ class OCIRegistryClient:
             async with self._client_lock:
                 if self._client is None:
                     self._client = guarded_async_client(
-                        self._guard, timeout=self._timeout, follow_redirects=True
+                        self._guard, https_only=True, timeout=self._timeout
                     )
         return self._client
 
@@ -252,19 +229,29 @@ class OCIRegistryClient:
 
     @staticmethod
     async def _request_once(
-        client: httpx.AsyncClient, method: str, url: str, headers: dict[str, str]
+        client: httpx.AsyncClient, method: str, url: str, headers: dict[str, str], max_bytes: int
     ) -> httpx.Response:
         """One HTTP request. A 5xx is turned into an exception so the retry
         policy above it can distinguish "the registry is having a bad
         moment" from a definitive answer (2xx/4xx), which is returned as-is
         for the caller to interpret."""
-        resp = await client.request(method, url, headers=headers)
+        resp = await bounded_request(
+            client,
+            client.build_request(method, url, headers=headers),
+            limit=max_bytes,
+            sensitive="Authorization" in headers,
+        )
         if resp.status_code >= 500:
             resp.raise_for_status()
         return resp
 
     async def _request(
-        self, client: httpx.AsyncClient, method: str, url: str, headers: dict[str, str]
+        self,
+        client: httpx.AsyncClient,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        max_bytes: int = MAX_BLOB_BYTES,
     ) -> httpx.Response:
         """Retry policy + rate limit + circuit breaker around one request.
 
@@ -279,7 +266,9 @@ class OCIRegistryClient:
         await self._limiter.acquire()
         policy = retry_policy(self._max_attempts, self._backoff_base)
         try:
-            resp: httpx.Response = await policy(self._request_once, client, method, url, headers)
+            resp: httpx.Response = await policy(
+                self._request_once, client, method, url, headers, max_bytes
+            )
         except httpx.HTTPError:
             self._breaker.record_failure()
             raise
@@ -290,22 +279,22 @@ class OCIRegistryClient:
         realm, params = parse_www_authenticate(challenge)
         if not realm:
             return ""
-        if not is_fetchable_realm(realm):
-            # The realm is a URL chosen by the far end. Fetching whatever it
-            # names turns any registry -- or anything on the path to one --
-            # into a redirector pointing this process at the host's internal
-            # network. An `https://` realm on a real registry is the norm;
-            # anything else is refused before a socket is opened.
-            logger.warning(f"Refusing token realm advertised by {self._host}: {realm!r}")
+        if not credentials_allowed(self._host, realm):
+            logger.warning(f"Refusing unapproved token origin advertised by {self._host}")
             return ""
         auth = (self._username, self._password) if self._username and self._password else None
-        if auth is not None and not credentials_allowed(self._host, realm):
-            logger.warning(
-                f"Token realm {httpx.URL(realm).host!r} is not {self._host}'s own "
-                "authorisation host: requesting the token without credentials"
-            )
-            auth = None
-        resp = await client.get(realm, params=params, auth=auth)
+        headers = {}
+        if auth:
+            import base64
+
+            encoded = base64.b64encode(f"{auth[0]}:{auth[1]}".encode()).decode("ascii")
+            headers["Authorization"] = f"Basic {encoded}"
+        resp = await bounded_request(
+            client,
+            client.build_request("GET", realm, params=params, headers=headers),
+            limit=64 * 1024,
+            sensitive=True,
+        )
         resp.raise_for_status()
         data = resp.json()
         if not isinstance(data, dict):
@@ -316,7 +305,9 @@ class OCIRegistryClient:
             logger.warning(f"Token endpoint for {self._host} returned a non-object body")
             return ""
         # Registries disagree on the field name; GCR/ECR use access_token.
-        token: str = data.get("token") or data.get("access_token") or ""
+        token = data.get("token") or data.get("access_token")
+        if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9._~+/=-]{1,16384}", token):
+            return ""
         return token
 
     async def list_tags(
@@ -402,15 +393,6 @@ class OCIRegistryClient:
     #: token is never used past the point a registry would refuse it.
     TOKEN_REUSE_SECONDS = 240.0
 
-    @staticmethod
-    def _repository_of(path: str) -> str:
-        """The repository scope a token is issued for: `library/alpine` for
-        `library/alpine/manifests/latest`."""
-        for marker in ("/manifests/", "/blobs/", "/tags/"):
-            if marker in path:
-                return path.split(marker, 1)[0]
-        return path
-
     async def get(
         self,
         path: str,
@@ -444,7 +426,15 @@ class OCIRegistryClient:
         url = f"https://{self._host}/v2/{path}"
         headers = {"Accept": accept} if accept else {}
         method = "HEAD" if head else "GET"
-        repository = self._repository_of(path)
+        repository, _, resource = path.rpartition("/")
+        repository, _, kind = repository.rpartition("/")
+        if not valid_repository_path(repository) or not (
+            kind == "manifests"
+            and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}|sha256:[a-f0-9]{64}", resource)
+            or kind == "blobs"
+            and re.fullmatch(r"sha256:[a-f0-9]{64}", resource)
+        ):
+            return self.Result(None, None, "invalid registry resource path")
         try:
             client = await self._get_client()
             cached = self._tokens.get(repository)
@@ -452,7 +442,7 @@ class OCIRegistryClient:
             sent = (
                 {**headers, "Authorization": f"Bearer {cached[0]}"} if fresh and cached else headers
             )
-            resp = await self._request(client, method, url, sent)
+            resp = await self._request(client, method, url, sent, max_bytes)
             if resp.status_code == 401:
                 token = await self._token(client, resp.headers.get("WWW-Authenticate", ""))
                 if not token:
@@ -460,8 +450,10 @@ class OCIRegistryClient:
                     return self.Result(None, 401, "the registry requires authentication")
                 self._tokens[repository] = (token, time.monotonic() + self.TOKEN_REUSE_SECONDS)
                 resp = await self._request(
-                    client, method, url, {**headers, "Authorization": f"Bearer {token}"}
+                    client, method, url, {**headers, "Authorization": f"Bearer {token}"}, max_bytes
                 )
+        except BodyTooLargeError:
+            return self.Result(None, None, "the registry response was too large")
         except (httpx.HTTPError, ValueError, CircuitOpenError) as e:
             logger.warning(f"Registry request failed for {self._host}/{path}: {e}")
             return self.Result(None, None, "the registry could not be reached")
@@ -476,11 +468,6 @@ class OCIRegistryClient:
                     "with `dockerls login` for a higher limit",
                 )
             return self.Result(None, resp.status_code, f"the registry answered {resp.status_code}")
-        if not head and len(resp.content) > max_bytes:
-            logger.warning(
-                f"Registry response for {self._host}/{path} exceeded {max_bytes} bytes; discarded"
-            )
-            return self.Result(None, resp.status_code, "the registry response was too large")
         return self.Result(resp, resp.status_code)
 
     @staticmethod
@@ -498,7 +485,11 @@ class OCIRegistryClient:
         target = next_link.get("url") if next_link else None
         if not target:
             return None
-        return str(httpx.URL(base_url).join(target))
+        base = httpx.URL(base_url)
+        candidate = base.join(target)
+        if origin(candidate) != origin(base) or candidate.path != base.path or candidate.userinfo:
+            raise ValueError("unsafe registry pagination URL")
+        return str(candidate)
 
     async def _fetch_tags(
         self,
@@ -526,18 +517,20 @@ class OCIRegistryClient:
         i.e. this genuinely was the end of the listing, regardless of why
         the loop stopped checking for more.
         """
+        if not valid_repository_path(repository):
+            return None, True
         url = f"https://{self._host}/v2/{repository}/tags/list?n={INITIAL_PAGE_SIZE}"
         headers: dict[str, str] = {}
         try:
             client = await self._get_client()
-            resp = await self._request(client, "GET", url, headers)
+            resp = await self._request(client, "GET", url, headers, 2 * 1024 * 1024)
             if resp.status_code == 401:
                 token = await self._token(client, resp.headers.get("WWW-Authenticate", ""))
                 if not token:
                     logger.warning(f"No anonymous token available for {self._host}")
                     return None, True
                 headers = {"Authorization": f"Bearer {token}"}
-                resp = await self._request(client, "GET", url, headers)
+                resp = await self._request(client, "GET", url, headers, 2 * 1024 * 1024)
 
             if resp.status_code == 404:
                 logger.info(f"Repository not found: {self._host}/{repository}")
@@ -552,20 +545,30 @@ class OCIRegistryClient:
                     f"Tag listing for {self._host}/{repository} returned a non-object body"
                 )
                 return None, True
-            all_tags = list(payload.get("tags") or [])
+            all_tags = _tags(payload)
+            seen_tags = set(all_tags)
+            total_bytes = len(resp.content)
+            visited = {url}
 
             pages = 1
             page_url = url
             next_url = self._next_page_url(resp, page_url)
             while next_url is not None and not (stop_when is not None and stop_when(all_tags)):
-                if pages >= MAX_TAG_PAGES:
+                if pages >= MAX_TAG_PAGES or next_url in visited or len(seen_tags) >= 50_000:
                     logger.warning(
                         f"Tag listing for {self._host}/{repository} exceeded "
                         f"{MAX_TAG_PAGES} pages; returning the {len(all_tags)} tags "
                         "gathered so far instead of following it further"
                     )
                     break
-                page_resp = await self._request(client, "GET", next_url, headers)
+                visited.add(next_url)
+                remaining = 16 * 1024 * 1024 - total_bytes
+                if remaining <= 0:
+                    break
+                page_resp = await self._request(
+                    client, "GET", next_url, headers, min(2 * 1024 * 1024, remaining)
+                )
+                total_bytes += len(page_resp.content)
                 if not page_resp.is_success:
                     logger.warning(
                         f"Tag listing page for {self._host}/{repository} answered "
@@ -576,14 +579,31 @@ class OCIRegistryClient:
                 page_payload = page_resp.json()
                 if not isinstance(page_payload, dict):
                     break
-                all_tags.extend(page_payload.get("tags") or [])
+                fresh = [tag for tag in _tags(page_payload) if tag not in seen_tags]
+                if not fresh:
+                    break
+                all_tags.extend(fresh[: 50_000 - len(all_tags)])
+                seen_tags.update(fresh)
                 pages += 1
                 page_url = next_url
                 next_url = self._next_page_url(page_resp, page_url)
 
             payload["tags"] = all_tags
-            complete = stop_when is None or next_url is None
+            complete = next_url is None
             return payload, complete
         except (httpx.HTTPError, ValueError, CircuitOpenError) as e:
             logger.warning(f"Tag listing failed for {self._host}/{repository}: {e}")
             return None, True
+
+
+def _tags(payload: dict[str, Any]) -> list[str]:
+    tags = payload.get("tags")
+    if tags is None:
+        return []
+    if (
+        not isinstance(tags, list)
+        or len(tags) > 50_000
+        or not all(isinstance(tag, str) and 0 < len(tag) <= 128 for tag in tags)
+    ):
+        raise ValueError("invalid registry tags")
+    return list(dict.fromkeys(tags))

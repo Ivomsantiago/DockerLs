@@ -1,165 +1,150 @@
-"""Digerir a entrada do build antes de ela virar imagem.
-
-Um relatório de segurança afirma coisas sobre uma imagem. Para a afirmação
-valer, é preciso poder responder *qual* imagem, e a partir de *qual* entrada
--- e é aí que a cadeia arrebentava: o `build` media o resultado sem registrar
-nada sobre o que entrou. Dois builds do mesmo `--tag` produziam relatórios
-indistinguíveis mesmo partindo de Dockerfiles diferentes.
-
-O que este módulo produz é o começo dessa cadeia: um digest determinístico do
-Dockerfile e do contexto de build. Determinístico importa mais do que parece:
-o mesmo conteúdo tem de dar o mesmo hash em qualquer máquina, em qualquer
-ordem de sistema de arquivos, ou a comparação entre dois builds não significa
-nada. Por isso os caminhos entram ordenados e relativos, e o nome de cada
-arquivo entra no digest junto do conteúdo -- renomear um arquivo muda o
-contexto tanto quanto editá-lo.
-
-O `.dockerignore` é respeitado porque ele decide o que o daemon realmente
-recebe: hashear o que fica de fora produziria um digest que muda sem que a
-imagem mude, e um controle que dispara sem motivo é um controle que as
-pessoas desligam.
-"""
+"""Measure Docker build inputs without following symlinks in the context."""
 
 from __future__ import annotations
 
-import fnmatch
 import hashlib
+import os
+import re
+import stat
 from typing import TYPE_CHECKING
-
-from loguru import logger
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-#: Lido em blocos para que um contexto com artefatos grandes não seja
-#: carregado inteiro na memória só para ser digerido.
-_CHUNK_BYTES = 1024 * 1024
-
-#: Teto de arquivos digeridos. Um contexto acima disto quase sempre significa
-#: um `.dockerignore` ausente -- e é melhor recusar a medir do que devolver um
-#: digest que levou minutos e não descreve o que foi enviado.
 MAX_CONTEXT_FILES = 50_000
+_MAX_IGNORE_BYTES = 1024 * 1024
+_LITERAL = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
+_ROOT_SUFFIX = re.compile(r"\*\.[A-Za-z0-9._-]+")
 
 
 class ContextTooLargeError(RuntimeError):
-    """O contexto tem mais arquivos do que se pode digerir com sentido."""
+    """The context cannot be measured within its resource budget."""
 
 
 def hash_file(path: Path) -> str:
-    """SHA-256 do conteúdo de um arquivo, em minúsculas e com prefixo."""
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(_CHUNK_BYTES):
-            digest.update(chunk)
+    """Hash a regular file and refuse replacements or changes during the read."""
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise OSError(f"{path}: expected a regular file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as handle:
+        opened = os.fstat(handle.fileno())
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
+            raise OSError(f"{path}: file changed during open")
+        digest = hashlib.file_digest(handle, "sha256")
+        after = os.fstat(handle.fileno())
+        if (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns) != (
+            after.st_size,
+            after.st_mtime_ns,
+            after.st_ctime_ns,
+        ):
+            raise OSError(f"{path}: file changed during read")
     return f"sha256:{digest.hexdigest()}"
 
 
-def hash_context(root: Path, *, dockerignore: Path | None = None) -> tuple[str, int]:
-    """Digest determinístico do contexto de build, e quantos arquivos entraram.
+def _safe_exclusions(ignore: Path) -> tuple[frozenset[str], tuple[str, ...]]:
+    """Only prune paths whose exclusion follows from a supported Docker rule.
 
-    Devolve o par para que o relatório possa dizer *sobre o que* o digest
-    fala: um hash sozinho não distingue "contexto vazio" de "contexto que
-    ninguém conseguiu ler".
+    Complex positive rules only broaden the measurement. Complex negations
+    disable pruning because they can bring an excluded descendant back.
     """
-    patterns = _ignore_patterns(dockerignore or root / ".dockerignore")
-    digest = hashlib.sha256()
-    counted = 0
+    try:
+        info = ignore.lstat()
+    except FileNotFoundError:
+        return frozenset(), ()
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(f"{ignore}: expected a regular Docker ignore file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(ignore, flags), "rb") as handle:
+        if not os.path.samestat(info, os.fstat(handle.fileno())):
+            raise OSError(f"{ignore}: ignore file changed during open")
+        raw = handle.read(_MAX_IGNORE_BYTES + 1)
+    if len(raw) > _MAX_IGNORE_BYTES:
+        raise ContextTooLargeError("dockerignore is too large to measure")
 
-    for path in _walk(root, patterns):
-        counted += 1
-        if counted > MAX_CONTEXT_FILES:
-            raise ContextTooLargeError(
-                f"the build context exceeds {MAX_CONTEXT_FILES} files; "
-                "almost always that means a missing .dockerignore"
+    literals: set[str] = set()
+    suffixes: set[str] = set()
+    protected: set[str] = set()
+    for raw_line in raw.decode("utf-8-sig").split("\n"):
+        if raw_line.startswith("#"):
+            continue
+        line = raw_line.strip()
+        if line.startswith("!"):
+            name = line[1:].strip().strip("/")
+            if not _LITERAL.fullmatch(name) or any(part in (".", "..") for part in name.split("/")):
+                return frozenset(), ()
+            protected.add(name.split("/", 1)[0])
+        else:
+            name = line.strip("/")
+            if _LITERAL.fullmatch(name) and all(
+                part not in (".", "..") for part in name.split("/")
+            ):
+                literals.add(name)
+            elif _ROOT_SUFFIX.fullmatch(name):
+                suffixes.add(name[1:])
+    return (
+        frozenset(name for name in literals if name.split("/", 1)[0] not in protected),
+        tuple(
+            sorted(
+                suffix
+                for suffix in suffixes
+                if not any(name.endswith(suffix) for name in protected)
             )
-        # O caminho entra no digest junto do conteúdo: renomear um arquivo
-        # muda o contexto tanto quanto editá-lo, e um digest que não visse o
-        # nome trataria as duas coisas como iguais.
-        relative = path.relative_to(root).as_posix()
-        digest.update(relative.encode("utf-8"))
-        digest.update(b"\0")
-        digest.update(hash_file(path).encode("ascii"))
-        digest.update(b"\n")
-
-    return f"sha256:{digest.hexdigest()}", counted
+        ),
+    )
 
 
-def _walk(root: Path, patterns: list[str]) -> list[Path]:
-    """Arquivos do contexto, ordenados, sem os ignorados.
+def hash_context(root: Path, *, dockerignore: Path | None = None) -> tuple[str, int]:
+    """Return deterministic input digests, conservatively including uncertain paths."""
+    ignore = dockerignore if dockerignore is not None else root / ".dockerignore"
 
-    A ordenação é o que torna o digest reprodutível: a ordem em que o sistema
-    de arquivos devolve entradas não é estável entre máquinas nem entre
-    execuções, e um digest que dependesse dela seria diferente a cada vez. Por
-    isso a lista é ordenada no fim, sobre os caminhos completos -- e não a cada
-    nível durante a descida, que produziria uma ordem diferente e portanto um
-    digest diferente para o mesmo conteúdo.
-
-    **A poda acontece na descida, não depois dela.** A versão anterior
-    percorria a árvore inteira com `rglob("*")` e descartava o que o
-    `.dockerignore` excluía, o que significa abrir `.git` e `node_modules`
-    arquivo por arquivo para jogar fora cada um. Num repositório real isso é a
-    quase totalidade do trabalho: num contexto de 52.400 arquivos em que 401
-    são enviados ao daemon, 98% do tempo era gasto lendo entradas que o build
-    nunca veria. Um diretório ignorado tem todos os seus arquivos ignorados
-    pela mesma regra, então não descer nele produz exatamente o mesmo conjunto.
-    """
-    files: list[Path] = []
-    stack: list[Path] = [root]
-
-    while stack:
-        directory = stack.pop()
+    def ignore_digest() -> str:
         try:
-            children = list(directory.iterdir())
-        except OSError as e:
-            # Um diretório ilegível não interrompe a digestão do resto: o
-            # `.dockerignore` pode muito bem excluí-lo, e o daemon não teria
-            # recebido nada dali de qualquer forma.
-            logger.debug(f"Could not list {directory}: {e}")
-            continue
+            return hash_file(ignore)
+        except FileNotFoundError:
+            return ""
 
-        for child in children:
-            # Symlink não é seguido nem digerido, como antes: seguir um daria
-            # ao digest um conteúdo de fora do contexto.
-            if child.is_symlink():
-                continue
-            relative = child.relative_to(root).as_posix()
-            if child.is_dir():
-                if not _is_ignored(relative, patterns):
-                    stack.append(child)
-            elif child.is_file() and not _is_ignored(relative, patterns):
-                files.append(child)
+    before_ignore = ignore_digest()
+    literals, suffixes = _safe_exclusions(ignore) if os.name == "posix" else (frozenset(), ())
+    entries: list[tuple[str, bytes]] = []
+    stack = [(root, "")]
+    counted = 0
+    while stack:
+        directory, prefix = stack.pop()
+        if not stat.S_ISDIR(directory.lstat().st_mode):
+            raise OSError(f"{directory}: context directory changed during walk")
+        with os.scandir(directory) as children:
+            for child in children:
+                relative = prefix + child.name
+                path = directory / child.name
+                if (
+                    relative not in ("Dockerfile", ".dockerignore")
+                    and path != ignore
+                    and (relative in literals or (not prefix and child.name.endswith(suffixes)))
+                ):
+                    continue
+                if len(entries) >= MAX_CONTEXT_FILES:
+                    raise ContextTooLargeError(
+                        f"context exceeds {MAX_CONTEXT_FILES} entries. Check .dockerignore"
+                    )
+                mode = child.stat(follow_symlinks=False).st_mode
+                if stat.S_ISDIR(mode):
+                    stack.append((path, relative + "/"))
+                    payload = b"d"
+                elif stat.S_ISLNK(mode):
+                    payload = b"l:" + os.fsencode(os.readlink(path))
+                    counted += 1
+                elif stat.S_ISREG(mode):
+                    payload = b"f:" + hash_file(path).encode("ascii")
+                    counted += 1
+                else:
+                    raise OSError(f"{path}: unsupported context entry")
+                permissions = str(stat.S_IMODE(mode)).encode("ascii")
+                entries.append((relative, permissions + b":" + payload))
 
-    # Sobre os caminhos completos, exatamente como o `sorted(rglob(...))`
-    # anterior: o digest de um contexto inalterado continua o mesmo, e um
-    # documento de procedência antigo segue comparável com um novo.
-    files.sort()
-    return files
-
-
-def _ignore_patterns(dockerignore: Path) -> list[str]:
-    if not dockerignore.is_file():
-        return []
-    patterns: list[str] = []
-    for raw in dockerignore.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw.strip()
-        # Negações (`!arquivo`) reincluem o que um padrão anterior tirou.
-        # Tratá-las como padrão comum excluiria exatamente o que elas mandam
-        # incluir, então ficam de fora da lista de exclusão.
-        if not line or line.startswith(("#", "!")):
-            continue
-        patterns.append(line.rstrip("/"))
-    return patterns
-
-
-def _is_ignored(relative: str, patterns: list[str]) -> bool:
-    for pattern in patterns:
-        if fnmatch.fnmatch(relative, pattern):
-            return True
-        # Um padrão de diretório cobre tudo abaixo dele: `.git` no
-        # .dockerignore significa `.git/**`, e comparar só o caminho completo
-        # deixaria passar cada arquivo lá dentro.
-        if relative.startswith(f"{pattern}/") or fnmatch.fnmatch(relative, f"{pattern}/*"):
-            return True
-        if any(fnmatch.fnmatch(part, pattern) for part in relative.split("/")[:-1]):
-            return True
-    return False
+    if ignore_digest() != before_ignore:
+        raise OSError("Docker ignore file changed during measurement")
+    digest = hashlib.sha256(b"dockerls-context-v2\0" + before_ignore.encode("ascii") + b"\0")
+    for relative, payload in sorted(entries):
+        digest.update(os.fsencode(relative) + b"\0" + payload + b"\0")
+    return f"sha256:{digest.hexdigest()}", counted

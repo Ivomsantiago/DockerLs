@@ -8,22 +8,8 @@ request, a config file or an environment variable therefore turns this tool
 into an SSRF primitive against the host's internal network. The response body
 never reaches the requester, but the *reach* does, and blind is still SSRF.
 
-The naive fix -- refuse every private address -- is wrong here, and the
-project brief says so explicitly: internal registries on RFC1918 addresses
-are ordinary, legitimate infrastructure, and a scanner that cannot look at
-`registry.internal:5000` is a scanner nobody can use. So the policy
-distinguishes two things that get lumped together:
-
-* **loopback and link-local** are refused by default. No legitimate registry
-  is reachable at `127.0.0.1` *from the perspective of a reference someone
-  else supplied*, and `169.254.0.0/16` is where every cloud provider parks
-  its credential endpoint. This is the actual attack.
-* **private ranges** (RFC1918, unique-local) are allowed by default, because
-  that is where real internal registries live -- and tightened with a single
-  setting when a deployment wants to.
-
-Either default can be overridden, and an explicit host allowlist wins over
-both: an operator who genuinely runs a registry on localhost says so once.
+Private, loopback and link-local destinations require explicit operator
+authorization. An exact host allowlist supports internal registries.
 
 Hostnames are judged by where they *resolve*, not by how they are spelled:
 `localhost` and an attacker-controlled name whose A record points at
@@ -64,8 +50,8 @@ _ALLOWING = (NetworkDecision.ALLOWED, NetworkDecision.ALLOWED_BY_ALLOWLIST)
 class NetworkPolicy:
     """What a reference is permitted to make this process talk to."""
 
-    #: RFC1918 / unique-local. Default True: internal registries are normal.
-    allow_private_networks: bool = True
+    #: RFC1918 / unique-local. Private networks require operator authorization.
+    allow_private_networks: bool = False
     #: 127.0.0.0/8, ::1. Default False -- this is the SSRF case, and a
     #: registry on localhost is a deliberate, local choice that deserves to
     #: be stated.

@@ -5,6 +5,7 @@ import contextlib
 import os
 import re
 import shutil
+import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,11 +53,34 @@ class PoolStats:
     reason: str = ""
 
 
+def _secure_directory(path: Path) -> None:
+    info = path.lstat()
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o022
+        or path.absolute() != path.resolve()
+    ):
+        raise OSError(f"unsafe cache directory: {path}")
+
+
+def _open_lock(path: Path) -> int:
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+        os.close(fd)
+        raise OSError(f"unsafe cache lock: {path}")
+    return fd
+
+
 def _try_lock(path: Path, *, shared: bool = False) -> int | None:
     """Take a `flock` on `path` without blocking. The fd is the lease."""
     if fcntl is None:
         return None
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fd = _open_lock(path)
+    except OSError:
+        return None
     try:
         fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
     except OSError:
@@ -68,7 +92,7 @@ def _try_lock(path: Path, *, shared: bool = False) -> int | None:
 def _lock_blocking(path: Path, *, shared: bool) -> int | None:
     if fcntl is None:
         return None
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    fd = _open_lock(path)
     try:
         fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
     except OSError:
@@ -213,7 +237,7 @@ class TrivyCachePool:
         if not all((db_dir / name).exists() for name in self._DB_FILES):
             return [], f"no vulnerability DB under {db_dir} yet"
         try:
-            self._root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self._prepare_root()
         except OSError as e:
             return [], f"cannot create {self._root}: {e}"
 
@@ -244,11 +268,21 @@ class TrivyCachePool:
             return slots, f"only {len(slots)} of {self._size} cache slots could be leased"
         return slots, ""
 
+    def _prepare_root(self) -> None:
+        self._root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _secure_directory(self._root.parent)
+        _secure_directory(self._root)
+
     def _prepare_slot(self, path: Path) -> None:
         path.mkdir(mode=0o700, exist_ok=True)
+        _secure_directory(path)
         marker = path / _MARKER
-        if not marker.exists():
-            marker.write_text("dockerls trivy cache slot\n")
+        try:
+            with marker.open("x", encoding="utf-8") as handle:
+                handle.write("dockerls trivy cache slot\n")
+        except FileExistsError:
+            if not stat.S_ISREG(marker.lstat().st_mode):
+                raise OSError(f"unsafe cache marker: {marker}") from None
         if _tree_bytes(path) > self._max_slot_bytes:
             logger.info(f"Trivy cache slot {path.name} over its limit; emptying it")
             self._empty_slot(path)
@@ -257,6 +291,7 @@ class TrivyCachePool:
 
     @staticmethod
     def _empty_slot(path: Path) -> None:
+        _secure_directory(path)
         for child in path.iterdir():
             if child.name == _MARKER:
                 continue
@@ -268,19 +303,23 @@ class TrivyCachePool:
 
     def _relink_db(self, slot: Path) -> None:
         """Hard-link the shared DB into `slot`, atomically and only if it differs."""
-        (slot / "db").mkdir(exist_ok=True)
+        (slot / "db").mkdir(mode=0o700, exist_ok=True)
+        _secure_directory(slot / "db")
         for name in self._DB_FILES:
             src = self._base / "db" / name
             dst = slot / "db" / name
             try:
-                if dst.exists() and os.path.samestat(src.stat(), dst.stat()):
+                source, target = src.lstat(), dst.lstat()
+                if stat.S_ISREG(target.st_mode) and os.path.samestat(source, target):
                     continue
             except OSError:
                 pass
             tmp = dst.with_name(f"{name}.link-{os.getpid()}")
             with contextlib.suppress(OSError):
                 tmp.unlink()
-            os.link(src, tmp)
+            if not stat.S_ISREG(src.lstat().st_mode):
+                raise OSError(f"unsafe cache database file: {src}")
+            os.link(src, tmp, follow_symlinks=False)
             os.replace(tmp, dst)
 
     # -- the shared DB -----------------------------------------------------
@@ -289,7 +328,7 @@ class TrivyCachePool:
     def _db_lease(self, *, shared: bool) -> Iterator[None]:
         fd = None
         try:
-            self._root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self._prepare_root()
             fd = _lock_blocking(self._root / "db.lock", shared=shared)
         except OSError as e:
             logger.debug(f"Trivy DB lease unavailable ({e}); continuing without it")
@@ -310,7 +349,7 @@ class TrivyCachePool:
 
         def acquire() -> int | None:
             try:
-                self._root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                self._prepare_root()
                 return _lock_blocking(self._root / "db.lock", shared=False)
             except OSError as e:
                 logger.debug(f"Trivy DB refresh lease unavailable ({e}); continuing without it")
@@ -327,6 +366,7 @@ class TrivyCachePool:
 
     def _prune(self, keep_below: int) -> None:
         """Remove this pool's own unleased slots that are stale or over the limit."""
+        _secure_directory(self._root)
         entries: list[tuple[float, int, Path, int]] = []
         for child in self._root.iterdir():
             match = _SLOT_NAME.match(child.name)
@@ -354,9 +394,8 @@ class TrivyCachePool:
         if fd is None:
             return False  # someone is using it
         try:
+            _secure_directory(path)
             shutil.rmtree(path, ignore_errors=True)
-            with contextlib.suppress(OSError):
-                lock.unlink()
             return not path.exists()
         finally:
             os.close(fd)

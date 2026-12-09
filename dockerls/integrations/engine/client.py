@@ -27,10 +27,7 @@ comando não vale o ganho.
 
 from __future__ import annotations
 
-import asyncio
 import json
-import os
-import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -39,7 +36,7 @@ from loguru import logger
 from dockerls.domain.entities.scan_result import ScanErrorKind, ScanResult, ScanStatus
 from dockerls.domain.entities.vulnerability import Severity, Vulnerability
 from dockerls.integrations.engine.locator import PROTOCOL_VERSION
-from dockerls.utils.subprocess_runner import MAX_OUTPUT_BYTES
+from dockerls.utils.subprocess_runner import MAX_OUTPUT_BYTES, OutputTooLargeError, run_capture
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -48,7 +45,7 @@ if TYPE_CHECKING:
 #: Teto do documento de resposta. Um lote de cem imagens muito ruidosas
 #: produz alguns MiB; o teto existe para que uma engine adulterada não vire
 #: consumo de memória sem limite deste lado da fronteira.
-MAX_RESPONSE_BYTES = 512 * 1024 * 1024
+MAX_RESPONSE_BYTES = 128 * 1024 * 1024
 
 #: Folga sobre a soma dos timeouts individuais. A engine já limita cada
 #: scan; isto só cobre o caso de ela própria travar sem medir nada.
@@ -152,46 +149,20 @@ class EngineClient:
         # de scans é conhecido só aqui.
         budget = self._timeout_seconds * max(1, target_count) + _ENGINE_OVERHEAD_SECONDS
         try:
-            process = await asyncio.create_subprocess_exec(
-                self._engine_path,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                # Grupo próprio, para que um Ctrl-C aqui derrube a engine e
-                # os scanners que ela abriu, e não só este processo.
-                start_new_session=True,
+            returncode, stdout, stderr = await run_capture(
+                [self._engine_path],
+                stdin=request,
+                timeout=budget,
+                max_output_bytes=MAX_RESPONSE_BYTES,
+                max_stderr_bytes=1024 * 1024,
             )
-        except OSError as e:
-            logger.warning(f"Could not start the Go engine: {e}")
-            return None
-
-        try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(request), timeout=budget)
-        except TimeoutError:
-            logger.warning(f"The Go engine exceeded its {budget:.0f}s budget; killing it")
-            await self._kill(process)
-            return None
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, TimeoutError, OutputTooLargeError) as e:
             logger.warning(f"The Go engine failed: {e}")
-            await self._kill(process)
             return None
-        except asyncio.CancelledError:
-            # A Ctrl-C or an outer task cancellation (the caller giving up,
-            # a sibling coroutine failing) unwinds this `await` without
-            # going through either except above. Without killing here, the
-            # engine -- started in its own session precisely so a Ctrl-C
-            # reaches it -- keeps running headless, still holding the
-            # per-worker cache locks the pool exists to serialize.
-            logger.warning("Cancelled while waiting for the Go engine; killing it")
-            await self._kill(process)
-            raise
 
-        if process.returncode != 0:
+        if returncode != 0:
             detail = stderr.decode(errors="replace")[:500]
-            logger.warning(f"The Go engine exited {process.returncode}: {detail}")
-            return None
-        if len(stdout) > MAX_RESPONSE_BYTES:
-            logger.warning("The Go engine produced a response beyond the size limit")
+            logger.warning(f"The Go engine exited {returncode}: {detail}")
             return None
 
         try:
@@ -203,39 +174,6 @@ class EngineClient:
             logger.warning("The Go engine produced a document that is not an object")
             return None
         return payload
-
-    @staticmethod
-    async def _kill(process: asyncio.subprocess.Process) -> None:
-        """Encerra a engine e a colhe.
-
-        Sem o `wait` a engine vira zumbi e os scanners que ela abriu ficam
-        segurando o lock do cache -- que é a contenção que o pool de
-        diretórios existe para eliminar.
-        """
-        if process.returncode is not None:
-            return
-        # `os.killpg`/`os.getpgid` don't exist on Windows -- not "raise
-        # OSError", the attributes are simply absent from the module there,
-        # which is also why mypy's Windows platform stub has no signature
-        # for them. The `sys.platform` guard (not a try/except) is what
-        # both mypy and the runtime need: mypy narrows on this exact
-        # pattern, and on Windows we never even attempt the POSIX call --
-        # we go straight to `process.kill()`, the portable fallback.
-        if sys.platform != "win32":
-            try:
-                os.killpg(os.getpgid(process.pid), 15)
-            except (OSError, ProcessLookupError):
-                with_fallback = getattr(process, "kill", None)
-                if with_fallback is not None:
-                    with_fallback()
-        else:
-            with_fallback = getattr(process, "kill", None)
-            if with_fallback is not None:
-                with_fallback()
-        try:
-            await asyncio.wait_for(process.wait(), timeout=5.0)
-        except (TimeoutError, ProcessLookupError):
-            logger.warning("The Go engine did not exit after being signalled")
 
     def _decode(
         self, payload: dict[str, Any], targets: Sequence[EngineTarget]

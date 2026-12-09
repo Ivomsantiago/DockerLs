@@ -140,35 +140,36 @@ class TestPruning:
 
         assert hash_context(outro)[0] == digest
 
-    def test_symlink_continua_fora(self, tmp_path):
-        """Seguir um daria ao digest um conteúdo de fora do contexto."""
-        alvo = tmp_path / "real"
-        alvo.mkdir()
-        (alvo / "dentro.txt").write_text("x")
-        (tmp_path / "link").symlink_to(alvo, target_is_directory=True)
+    def test_links_bind_their_target_without_following_it(self, tmp_path):
+        target = tmp_path / "target"
+        target.mkdir()
+        _write(target, "payload", "initial")
+        link = tmp_path / "link"
+        link.symlink_to(target, target_is_directory=True)
+        first, counted = hash_context(tmp_path)
+        assert counted == 2
+        link.unlink()
+        link.symlink_to("different-target", target_is_directory=True)
+        assert hash_context(tmp_path)[0] != first
 
-        _, contados = hash_context(tmp_path)
+    def test_ignored_parent_can_have_an_included_child(self, tmp_path):
+        _write(tmp_path, ".dockerignore", "ignored/\n!ignored/include.txt\n")
+        child = _write(tmp_path, "ignored/include.txt", "first")
+        first, _ = hash_context(tmp_path)
+        child.write_text("second")
+        assert hash_context(tmp_path)[0] != first
 
-        assert contados == 1
+    def test_unreadable_directory_invalidates_measurement(self, tmp_path, monkeypatch):
+        import os
 
-    def test_diretorio_ilegivel_nao_interrompe_o_resto(self, tmp_path, monkeypatch):
-        """O `.dockerignore` pode muito bem excluí-lo, e o daemon não teria
-        recebido nada dali de qualquer forma."""
-        (tmp_path / "ok.txt").write_text("x")
-        proibido = tmp_path / "proibido"
-        proibido.mkdir()
-        (proibido / "dentro.txt").write_text("y")
+        _write(tmp_path, "forbidden/file")
+        original = os.scandir
 
-        original = Path.iterdir
+        def scandir(path):
+            if Path(path).name == "forbidden":
+                raise PermissionError("unreadable")
+            return original(path)
 
-        def iterdir(self):
-            if self.name == "proibido":
-                raise PermissionError("sem acesso")
-            return original(self)
-
-        monkeypatch.setattr(Path, "iterdir", iterdir)
-
-        digest, contados = hash_context(tmp_path)
-
-        assert contados == 1
-        assert digest.startswith("sha256:")
+        monkeypatch.setattr(os, "scandir", scandir)
+        with pytest.raises(PermissionError):
+            hash_context(tmp_path)

@@ -25,17 +25,20 @@ _VERIFICADO = {
     "tag": "app:1.0",
     "status": "VERIFIED",
     "source": {
-        "dockerfile_sha256": "sha256:aaa",
-        "context_sha256": "sha256:bbb",
+        "dockerfile_sha256": "sha256:" + "a" * 64,
+        "context_sha256": "sha256:" + "b" * 64,
         "context_files": 12,
-        "base_images": {"python:3.12-alpine": "sha256:ccc"},
+        "base_images": {"python:3.12-alpine": "sha256:" + "c" * 64},
         "git_revision": "abc123",
         "git_dirty": False,
     },
-    "source_after_build": {"dockerfile_sha256": "sha256:aaa", "context_sha256": "sha256:bbb"},
+    "source_after_build": {
+        "dockerfile_sha256": "sha256:" + "a" * 64,
+        "context_sha256": "sha256:" + "b" * 64,
+    },
     "artifact": {
-        "image_id": "sha256:ddd",
-        "repo_digest": "sha256:eee",
+        "image_id": "sha256:" + "d" * 64,
+        "repo_digest": "sha256:" + "e" * 64,
         "published_reference": "reg.io/app:1.0",
         "scanner": "trivy 0.58",
     },
@@ -53,13 +56,13 @@ def test_documento_integro_passa(tmp_path: Path):
 
     assert result.exit_code == EXIT_OK
     assert "VERIFIED" in result.output
-    assert "sha256:eee" in result.output
+    assert "sha256:" + "e" * 64 in result.output
 
 
 def test_status_gravado_nao_e_acreditado(tmp_path: Path):
     """O campo é editável por qualquer um; a comparação entre os digests não."""
     adulterado = json.loads(json.dumps(_VERIFICADO))
-    adulterado["source_after_build"]["dockerfile_sha256"] = "sha256:outro"
+    adulterado["source_after_build"]["dockerfile_sha256"] = "sha256:" + "f" * 64
 
     result = runner.invoke(app, ["provenance", _write(tmp_path, adulterado), "--no-color"])
 
@@ -69,7 +72,7 @@ def test_status_gravado_nao_e_acreditado(tmp_path: Path):
 
 def test_contexto_alterado_durante_o_build_reprova(tmp_path: Path):
     adulterado = json.loads(json.dumps(_VERIFICADO))
-    adulterado["source_after_build"]["context_sha256"] = "sha256:outro"
+    adulterado["source_after_build"]["context_sha256"] = "sha256:" + "f" * 64
 
     result = runner.invoke(app, ["provenance", _write(tmp_path, adulterado), "--no-color"])
 
@@ -108,8 +111,9 @@ def test_formato_json_traz_o_sujeito_da_atestacao(tmp_path: Path):
 
     payload = json.loads(result.output)
     assert payload["subject_name"] == "reg.io/app:1.0"
-    assert payload["subject_digest"] == "sha256:eee"
-    assert payload["attestable"] is True
+    assert payload["subject_digest"] == "sha256:" + "e" * 64
+    assert payload["attestable"] is False
+    assert payload["authenticated"] is False
 
 
 def test_github_output_recebe_o_sujeito(tmp_path: Path, monkeypatch):
@@ -120,11 +124,8 @@ def test_github_output_recebe_o_sujeito(tmp_path: Path, monkeypatch):
         app, ["provenance", _write(tmp_path, _VERIFICADO), "--github-output", "--no-color"]
     )
 
-    assert result.exit_code == EXIT_OK
-    escrito = saida.read_text(encoding="utf-8")
-    assert "subject-name=reg.io/app:1.0" in escrito
-    assert "subject-digest=sha256:eee" in escrito
-    assert "provenance-status=VERIFIED" in escrito
+    assert result.exit_code == EXIT_POLICY
+    assert not saida.exists()
 
 
 def test_github_output_fora_do_actions_avisa_em_vez_de_escrever_em_qualquer_lugar(
@@ -136,17 +137,17 @@ def test_github_output_fora_do_actions_avisa_em_vez_de_escrever_em_qualquer_luga
         app, ["provenance", _write(tmp_path, _VERIFICADO), "--github-output", "--no-color"]
     )
 
-    assert result.exit_code == EXIT_OK
-    assert "GITHUB_OUTPUT" in result.output
+    assert result.exit_code == EXIT_POLICY
+    assert "--github-output in the publishing step" in result.output
 
 
 def test_id_local_serve_de_sujeito_quando_nao_houve_push(tmp_path: Path):
     local = json.loads(json.dumps(_VERIFICADO))
-    local["artifact"] = {"image_id": "sha256:ddd"}
+    local["artifact"] = {"image_id": "sha256:" + "d" * 64}
 
     result = runner.invoke(
         app, ["provenance", _write(tmp_path, local), "--format", "json", "--no-color"]
     )
 
     payload = json.loads(result.output)
-    assert payload["subject_digest"] == "sha256:ddd"
+    assert payload["subject_digest"] == "sha256:" + "d" * 64

@@ -15,6 +15,7 @@ from dockerls.domain.interfaces.scanner import ScannerInterface
 from dockerls.infrastructure.toolchain.db_metadata import read_grype_built_at
 from dockerls.integrations.engine.batch import EngineBatchScanner
 from dockerls.integrations.scan_errors import classify_scanner_error
+from dockerls.integrations.scan_report import InvalidScanReportError, grype_matches
 from dockerls.integrations.scan_target import (
     blocked_scan_result,
     blocked_target_reason,
@@ -252,7 +253,7 @@ class GrypeScanner(ScannerInterface):
                 error_message=f"Scan exceeded {self._timeout}s timeout",
                 error_kind=ScanErrorKind.TIMEOUT,
             )
-        except json.JSONDecodeError as e:
+        except (json.JSONDecodeError, InvalidScanReportError) as e:
             logger.error(f"Grype produced unparseable JSON for {safe_ref}: {e}")
             return ScanResult(
                 image_reference=safe_ref,
@@ -295,7 +296,7 @@ class GrypeScanner(ScannerInterface):
         finding with an empty field.
         """
         vulns: list[Vulnerability] = []
-        for match in _safe_list(data.get("matches")):
+        for match in grype_matches(data):
             if not isinstance(match, dict):
                 continue
             vd = match.get("vulnerability")
