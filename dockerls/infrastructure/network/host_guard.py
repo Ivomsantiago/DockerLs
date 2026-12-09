@@ -5,9 +5,6 @@ This is the half that performs the lookup, which is I/O and therefore
 belongs out here -- and keeping them apart is what lets the rule be tested
 exhaustively against address literals with no network at all.
 
-Answers are memoised for the lifetime of the guard: a `recommend` run asks
-about the same handful of registries once per candidate, and a name that was
-just refused does not become acceptable a millisecond later.
 """
 
 from __future__ import annotations
@@ -34,28 +31,20 @@ class HostGuard:
 
     def __init__(self, policy: NetworkPolicy | None = None):
         self._policy = policy or NetworkPolicy()
-        self._decisions: dict[str, NetworkDecision] = {}
 
     @property
     def policy(self) -> NetworkPolicy:
         return self._policy
 
     def decide(self, host: str) -> NetworkDecision:
-        cached = self._decisions.get(host)
-        if cached is not None:
-            return cached
-
         if self._policy.is_allowlisted(host):
-            decision = NetworkDecision.ALLOWED_BY_ALLOWLIST
-        else:
-            hostname = hostname_of(host)
-            decision = (
-                self._policy.decide_addresses(_resolve(hostname))
-                if hostname
-                else NetworkDecision.BLOCKED_UNRESOLVABLE
-            )
-        self._decisions[host] = decision
-        return decision
+            return NetworkDecision.ALLOWED_BY_ALLOWLIST
+        hostname = hostname_of(host)
+        return (
+            self._policy.decide_addresses(_resolve(hostname))
+            if hostname
+            else NetworkDecision.BLOCKED_UNRESOLVABLE
+        )
 
     def allows(self, host: str) -> bool:
         return self.decide(host) in (

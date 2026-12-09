@@ -144,7 +144,7 @@ class Settings(BaseSettings):
     # cloud metadata endpoint or a service on the runner. Private ranges are
     # allowed by default because internal registries are ordinary; loopback
     # and link-local are not, because that is the actual attack.
-    network_allow_private_networks: bool = True
+    network_allow_private_networks: bool = False
     network_allow_loopback: bool = False
     network_allow_link_local: bool = False
     #: Hosts permitted regardless of where they resolve ("registry:5000").

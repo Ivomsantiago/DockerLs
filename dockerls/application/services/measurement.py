@@ -602,7 +602,7 @@ class MeasurementService:
         for chunk in chunks:
             if not self._deadline.allows(self._min_scan_seconds):
                 break
-            targets = [("|".join(key), _dedup_of(key)) for key, _, _, _ in chunk]
+            targets = [(measured, _dedup_of(key)) for key, _, _, measured in chunk]
             platform = str(self._platform)
             started = time.monotonic()
 

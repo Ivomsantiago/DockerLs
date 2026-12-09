@@ -23,6 +23,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
+import signal
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 from loguru import logger
@@ -33,10 +37,10 @@ if TYPE_CHECKING:
 #: Most a scanner may write to one stream before the run is abandoned.
 #: `communicate()` accumulates the whole output in memory, so an image with a
 #: pathological number of findings -- or a scanner that has been tampered
-#: with -- was read without any bound at all. 256 MiB is far above any real
+#: with -- was read without any bound at all. 64 MiB is far above any real
 #: Trivy or Grype JSON (a very noisy image produces single-digit MiB) and far
 #: below what would put the host under memory pressure.
-MAX_OUTPUT_BYTES = 256 * 1024 * 1024
+MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 
 #: Read granularity. Large enough that the loop is not the bottleneck, small
 #: enough that the cap is enforced promptly.
@@ -96,6 +100,8 @@ async def run_capture(
     timeout: float,
     env: Mapping[str, str] | None = None,
     max_output_bytes: int = MAX_OUTPUT_BYTES,
+    max_stderr_bytes: int | None = None,
+    stdin: bytes | None = None,
 ) -> tuple[int, bytes, bytes]:
     """Run `argv`, returning ``(returncode, stdout, stderr)``.
 
@@ -111,21 +117,58 @@ async def run_capture(
     """
     proc = await asyncio.create_subprocess_exec(  # noqa: S603 -- argv list, no shell
         *argv,
+        stdin=asyncio.subprocess.PIPE if stdin is not None else None,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         env=env,
+        start_new_session=os.name == "posix",
         preexec_fn=_no_core_dumps if _CAN_LIMIT_CORE else None,  # noqa: PLW1509
     )
     try:
         stdout, stderr = await asyncio.wait_for(
-            _communicate_capped(proc, max_output_bytes), timeout=timeout
+            _communicate_capped(proc, max_output_bytes, max_stderr_bytes, stdin),
+            timeout=timeout,
         )
-    finally:
+    except BaseException:
         await _reap(proc, argv[0])
+        raise
     return proc.returncode or 0, stdout, stderr
 
 
-async def _communicate_capped(proc: asyncio.subprocess.Process, limit: int) -> tuple[bytes, bytes]:
+def run_capture_text(
+    argv: list[str],
+    *,
+    timeout: float,
+    max_output_bytes: int = MAX_OUTPUT_BYTES,
+    max_stderr_bytes: int = 1024 * 1024,
+    env: Mapping[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    def run() -> tuple[int, bytes, bytes]:
+        return asyncio.run(
+            run_capture(
+                argv,
+                timeout=timeout,
+                env=env,
+                max_output_bytes=max_output_bytes,
+                max_stderr_bytes=max_stderr_bytes,
+            )
+        )
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        code, stdout, stderr = run()
+    else:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            code, stdout, stderr = executor.submit(run).result()
+    return subprocess.CompletedProcess(
+        argv, code, stdout.decode("utf-8", "replace"), stderr.decode("utf-8", "replace")
+    )
+
+
+async def _communicate_capped(
+    proc: asyncio.subprocess.Process, limit: int, stderr_limit: int | None, stdin: bytes | None
+) -> tuple[bytes, bytes]:
     """`communicate()` with a ceiling on each stream.
 
     Both streams are drained concurrently for the same reason the stdlib
@@ -147,15 +190,39 @@ async def _communicate_capped(proc: asyncio.subprocess.Process, limit: int) -> t
         # refuse: `communicate()` is the interface everything implements,
         # and a real child created with PIPE above always has the readers,
         # so the ceiling applies wherever it can actually be exceeded.
-        result: tuple[bytes, bytes] = await proc.communicate()
+        result: tuple[bytes, bytes] = await (
+            proc.communicate() if stdin is None else proc.communicate(stdin)
+        )
         return result
 
-    stdout, stderr = await asyncio.gather(
-        _read_capped(stdout_reader, limit, "stdout"),
-        _read_capped(stderr_reader, limit, "stderr"),
-    )
-    await proc.wait()
-    return stdout, stderr
+    tasks = [
+        asyncio.create_task(_read_capped(stdout_reader, limit, "stdout")),
+        asyncio.create_task(
+            _read_capped(stderr_reader, limit if stderr_limit is None else stderr_limit, "stderr")
+        ),
+        asyncio.create_task(_write_stdin(proc.stdin, stdin)),
+    ]
+    try:
+        stdout, stderr, _ = await asyncio.gather(*tasks)
+        await proc.wait()
+        return stdout, stderr
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _write_stdin(stream: asyncio.StreamWriter | None, payload: bytes | None) -> bytes:
+    if stream is not None and payload is not None:
+        try:
+            for start in range(0, len(payload), _CHUNK_BYTES):
+                stream.write(payload[start : start + _CHUNK_BYTES])
+                await stream.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            stream.close()
+    return b""
 
 
 async def _read_capped(stream: asyncio.StreamReader, limit: int, name: str) -> bytes:
@@ -180,20 +247,41 @@ async def _reap(proc: asyncio.subprocess.Process, name: str) -> None:
     `returncode` is set. Shielded from cancellation so that a Ctrl-C
     arriving *during* cleanup cannot skip the kill it is here to perform.
     """
-    if proc.returncode is not None:
+    pid = getattr(proc, "pid", None)
+    if proc.returncode is not None and (os.name != "posix" or not isinstance(pid, int)):
         return
-    logger.warning(f"Killing unfinished subprocess {name} (pid {proc.pid})")
+    logger.warning(f"Killing unfinished subprocess {name} (pid {pid})")
     with contextlib.suppress(ProcessLookupError):
-        proc.terminate()
+        _signal_process(proc, signal.SIGTERM)
     try:
         await asyncio.shield(asyncio.wait_for(proc.wait(), timeout=_TERMINATE_GRACE_SECONDS))
     except (TimeoutError, asyncio.CancelledError):
         with contextlib.suppress(ProcessLookupError):
-            proc.kill()
+            _signal_process(proc, getattr(signal, "SIGKILL", signal.SIGTERM), force=True)
+        _close_transport(proc)
         with contextlib.suppress(asyncio.CancelledError):
             await asyncio.shield(proc.wait())
     finally:
+        if os.name == "posix" and isinstance(pid, int):
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(pid, signal.SIGKILL)
         _close_transport(proc)
+
+
+def _signal_process(
+    proc: asyncio.subprocess.Process, sig: signal.Signals, *, force: bool = False
+) -> None:
+    pid = getattr(proc, "pid", None)
+    if os.name == "posix" and isinstance(pid, int):
+        try:
+            os.killpg(pid, sig)
+            return
+        except ProcessLookupError:
+            pass
+    if force:
+        proc.kill()
+    else:
+        proc.terminate()
 
 
 def _close_transport(proc: asyncio.subprocess.Process) -> None:

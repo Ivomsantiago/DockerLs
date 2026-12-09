@@ -2,6 +2,7 @@ package scan
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"github.com/Ivomsantiago/dockerls/engine/internal/protocol"
@@ -12,11 +13,13 @@ import (
 // relatório de imagem ruidosa passa de 10MB, e o map aloca uma interface e
 // um string por chave de cada achado.
 type trivyReport struct {
-	Results []struct {
+	SchemaVersion json.RawMessage `json:"SchemaVersion"`
+	ArtifactType  json.RawMessage `json:"ArtifactType"`
+	Results       []*struct {
 		Class           string `json:"Class"`
 		Type            string `json:"Type"`
 		Target          string `json:"Target"`
-		Vulnerabilities []struct {
+		Vulnerabilities []*struct {
 			VulnerabilityID  string               `json:"VulnerabilityID"`
 			Severity         string               `json:"Severity"`
 			SeveritySource   string               `json:"SeveritySource"`
@@ -65,11 +68,20 @@ func ParseTrivy(imageRef string, raw []byte, timestamp string) (protocol.Result,
 		return protocol.Result{}, err
 	}
 
+	if report.Results == nil ||
+		(report.SchemaVersion != nil && string(report.SchemaVersion) != "2") ||
+		(report.ArtifactType != nil && string(report.ArtifactType) != `"container_image"`) {
+		return protocol.Result{}, errors.New("invalid Trivy Results or report metadata")
+	}
+
 	// Uma alocação só para todos os achados: contar antes é uma passada
 	// barata sobre slices já decodificados, e evita o crescimento
 	// geométrico do append num relatório com milhares de linhas.
 	total := 0
 	for _, r := range report.Results {
+		if r == nil {
+			return protocol.Result{}, errors.New("invalid Trivy result entry")
+		}
 		total += len(r.Vulnerabilities)
 	}
 	vulns := make([]protocol.Vulnerability, 0, total)
@@ -82,6 +94,9 @@ func ParseTrivy(imageRef string, raw []byte, timestamp string) (protocol.Result,
 			pkgType = result.Type
 		}
 		for _, v := range result.Vulnerabilities {
+			if v == nil || strings.TrimSpace(v.VulnerabilityID) == "" {
+				return protocol.Result{}, errors.New("missing Trivy vulnerability identification")
+			}
 			severity, ok := knownSeverities[strings.ToUpper(v.Severity)]
 			if !ok {
 				severity = "UNKNOWN"

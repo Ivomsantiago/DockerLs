@@ -18,6 +18,12 @@ sobre a recusa de transformar isso em afirmação.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import os
+import stat
+import tempfile
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -35,6 +41,8 @@ from dockerls.domain.value_objects.base_upgrade import (
 )
 
 if TYPE_CHECKING:
+    from typing import TextIO
+
     from dockerls.application.services.tag_history_store import TagHistoryStore
     from dockerls.domain.value_objects.tag_history import TagHistory
     from dockerls.integrations.registry.inspector import RegistryInspector
@@ -106,6 +114,69 @@ def _history_key(base: DeclaredBase) -> str:
     return f"{base.name}:{base.tag or 'latest'}"
 
 
+def _unchanged_dockerfile(before: os.stat_result, after: os.stat_result) -> bool:
+    return os.path.samestat(before, after) and (
+        before.st_size,
+        before.st_mtime_ns,
+        before.st_ctime_ns,
+    ) == (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+
+
+def _write_staged(handle: TextIO, content: str, mode: int) -> None:
+    handle.write(content)
+    handle.flush()
+    if hasattr(os, "fchmod"):
+        os.fchmod(handle.fileno(), mode)
+    os.fsync(handle.fileno())
+
+
+def _replace_dockerfile(
+    path: Path, content: str, original: os.stat_result, directory: os.stat_result
+) -> None:
+    mode = stat.S_IMODE(original.st_mode)
+    if os.name == "posix":
+        parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if not os.path.samestat(directory, os.fstat(parent_fd)):
+                raise OSError("Dockerfile directory changed before replacement")
+            name = f".dockerls-{uuid.uuid4().hex}"
+            fd = os.open(
+                name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=parent_fd,
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    _write_staged(handle, content, mode)
+                current = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+                if not _unchanged_dockerfile(original, current):
+                    raise OSError("Dockerfile changed before replacement")
+                os.replace(name, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            finally:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(name, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+        return
+
+    fd, name = tempfile.mkstemp(prefix=".dockerls-", dir=path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            _write_staged(handle, content, mode)
+        if (
+            not os.path.samestat(directory, path.parent.stat())
+            or path.parent != path.parent.resolve()
+            or not _unchanged_dockerfile(original, path.lstat())
+        ):
+            raise OSError("Dockerfile changed before replacement")
+        os.chmod(temporary, mode)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 class UpgradeBaseUseCase:
     """Confere as bases de um Dockerfile contra o registry."""
 
@@ -117,23 +188,47 @@ class UpgradeBaseUseCase:
         self, dockerfile_path: str | Path, *, apply: bool = True
     ) -> UpgradeBaseResult:
         path = Path(dockerfile_path)
-        if path.is_dir():
-            path = path / "Dockerfile"
-        if not path.is_file():
-            return UpgradeBaseResult(dockerfile=str(path), error=f"Dockerfile not found at {path}")
-
-        content = path.read_text(encoding="utf-8")
+        try:
+            if stat.S_ISDIR(path.lstat().st_mode):
+                path = path / "Dockerfile"
+            parent = path.parent.resolve(strict=True)
+            path = parent / path.name
+            directory = parent.stat()
+            original = path.lstat()
+            if not stat.S_ISREG(original.st_mode):
+                raise OSError("Dockerfile must be a regular file")
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            with os.fdopen(os.open(path, flags), encoding="utf-8") as handle:
+                if not os.path.samestat(original, os.fstat(handle.fileno())):
+                    raise OSError("Dockerfile changed during open")
+                content = handle.read()
+        except (OSError, UnicodeError) as e:
+            return UpgradeBaseResult(dockerfile=str(path), error=f"could not read {path}: {e}")
         bases = parse_bases(content)
         if not bases:
             return UpgradeBaseResult(dockerfile=str(path), error="no FROM instruction found")
 
         findings: list[BaseFinding] = []
         histories: dict[str, TagHistory] = {}
+        representatives = {_history_key(base): base for base in bases}
+        slots = asyncio.Semaphore(8)
+
+        async def resolve(base: DeclaredBase) -> str:
+            async with slots:
+                return await self._current_digest(base)
+
+        digests = dict(
+            zip(
+                representatives,
+                await asyncio.gather(*(resolve(base) for base in representatives.values())),
+                strict=True,
+            )
+        )
         for base in bases:
-            digest = await self._current_digest(base)
+            key = _history_key(base)
+            digest = digests[key]
             findings.append(classify(base, digest))
-            if self._history is not None and digest:
-                key = _history_key(base)
+            if self._history is not None and digest and key not in histories:
                 histories[key] = await self._history.observe(key, digest)
         updated, would_apply = rewrite(content, findings)
 
@@ -145,7 +240,7 @@ class UpgradeBaseUseCase:
         )
         if apply and would_apply and updated != content:
             try:
-                path.write_text(updated, encoding="utf-8")
+                _replace_dockerfile(path, updated, original, directory)
             except OSError as e:
                 # Não conseguir escrever não invalida o diagnóstico: o
                 # relatório continua válido e a pessoa aplica à mão.

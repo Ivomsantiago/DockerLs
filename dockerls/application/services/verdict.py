@@ -176,9 +176,9 @@ def _why(analysis: ImageAnalysis) -> list[str]:
     scan = analysis.scan
     reasons: list[str] = []
 
-    if scan.critical_count == 0:
+    if scan.is_verified and scan.critical_count == 0:
         reasons.append("no CRITICAL vulnerabilities")
-    if scan.high_count == 0:
+    if scan.is_verified and scan.high_count == 0:
         reasons.append("no HIGH vulnerabilities")
     # "No known-exploited vulnerabilities" is the strongest claim this tool
     # makes about real-world exploitation, and it may only be made when the

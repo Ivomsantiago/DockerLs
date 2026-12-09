@@ -25,6 +25,7 @@ que é.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -207,25 +208,19 @@ def _walk(
             truncated = True
             continue
         try:
-            children = sorted(directory.iterdir())
+            with os.scandir(directory) as entries:
+                children = sorted(entries, key=lambda entry: entry.name)
+                for child in children:
+                    if child.is_dir(follow_symlinks=False):
+                        if child.name not in _SKIPPED_DIRECTORIES:
+                            stack.append((directory / child.name, depth + 1))
+                    elif _is_dockerfile(child.name) and child.is_file(follow_symlinks=False):
+                        if len(found) >= max_files:
+                            return sorted(found), True, tuple(sorted(unreadable))
+                        found.append(directory / child.name)
         except OSError as e:
             logger.debug(f"Could not list {directory}: {e}")
             unreadable.append(_relative(directory, root))
-            continue
-
-        for child in children:
-            # Symlinks nunca são seguidos: um link para `/` transformaria a
-            # varredura de um repositório numa varredura da máquina.
-            if child.is_symlink():
-                continue
-            if child.is_dir():
-                if child.name not in _SKIPPED_DIRECTORIES:
-                    stack.append((child, depth + 1))
-            elif _is_dockerfile(child.name):
-                if len(found) >= max_files:
-                    truncated = True
-                    continue
-                found.append(child)
 
     found.sort()
     return found, truncated, tuple(sorted(unreadable))

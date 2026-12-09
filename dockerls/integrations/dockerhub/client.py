@@ -10,7 +10,11 @@ from loguru import logger
 
 from dockerls.domain.entities.image import DockerImage
 from dockerls.domain.interfaces.image_repository import ImageRepositoryInterface
-from dockerls.infrastructure.network.guarded_client import guarded_async_client
+from dockerls.infrastructure.network.guarded_client import (
+    bounded_request,
+    guarded_async_client,
+    origin,
+)
 from dockerls.integrations.dockerhub.urls import build_tag_api_url
 from dockerls.utils.retry import (
     DEFAULT_BACKOFF_BASE,
@@ -81,9 +85,9 @@ class DockerHubClient(ImageRepositoryInterface):
                 if self._client is None:
                     self._client = guarded_async_client(
                         self._guard,
+                        https_only=True,
                         timeout=self._timeout,
                         headers={"Accept": "application/json"},
-                        follow_redirects=True,
                     )
         return self._client
 
@@ -102,18 +106,24 @@ class DockerHubClient(ImageRepositoryInterface):
         if not self._username or not self._token:
             return False
         try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
-                resp = await client.post(
+            client = await self._get_client()
+            resp = await bounded_request(
+                client,
+                client.build_request(
+                    "POST",
                     f"{self.BASE_URL}/users/login/",
                     json={"username": self._username, "password": self._token},
-                )
-                if resp.status_code == 200:
-                    body = resp.json()
-                    if not isinstance(body, dict):
-                        logger.warning("Docker Hub auth returned a non-object body")
-                        return False
-                    self._auth_token = body.get("token", "")
-                    return bool(self._auth_token)
+                ),
+                limit=64 * 1024,
+                sensitive=True,
+            )
+            if resp.status_code == 200:
+                body = resp.json()
+                if not isinstance(body, dict):
+                    logger.warning("Docker Hub auth returned a non-object body")
+                    return False
+                self._auth_token = body.get("token", "")
+                return bool(self._auth_token)
         except (httpx.HTTPError, ValueError) as e:
             # ValueError covers a 200 whose body is not JSON -- a captive
             # portal or proxy error page. Failing to authenticate degrades to
@@ -135,10 +145,16 @@ class DockerHubClient(ImageRepositoryInterface):
         return resp
 
     async def _get_once(self, client: httpx.AsyncClient, url: str) -> httpx.Response:
-        resp = await client.get(url, headers=self._auth_headers())
+        resp = await bounded_request(
+            client,
+            client.build_request("GET", url, headers=self._auth_headers()),
+            limit=2 * 1024 * 1024,
+        )
         if resp.status_code == 429:
             retry_after = resp.headers.get("Retry-After")
-            wait_s = float(retry_after) if retry_after and retry_after.isdigit() else 2.0
+            wait_s = 2.0
+            if retry_after and retry_after.isascii() and retry_after.isdigit():
+                wait_s = float(min(5, int(retry_after))) if len(retry_after) < 10 else 5.0
             logger.warning(f"Rate limited by Docker Hub, waiting {wait_s}s")
             await asyncio.sleep(wait_s)
             resp.raise_for_status()
@@ -183,9 +199,22 @@ class DockerHubClient(ImageRepositoryInterface):
         )
 
         client = await self._get_client()
-        while url and len(tags) < limit:
+        expected = httpx.URL(self.BASE_URL)
+        visited: set[str] = set()
+        seen_tags: set[str] = set()
+        total_bytes = 0
+        deadline = asyncio.get_running_loop().time() + self._timeout
+        while url and len(tags) < limit and len(visited) < 20 and total_bytes < 16 * 1024 * 1024:
             try:
-                resp = await self._get_json(client, url)
+                page = expected.join(url)
+                if origin(page) != origin(expected) or page.userinfo or str(page) in visited:
+                    break
+                visited.add(str(page))
+                async with asyncio.timeout_at(deadline):
+                    resp = await self._get_json(client, str(page))
+                total_bytes += len(resp.content)
+                if total_bytes > 16 * 1024 * 1024:
+                    break
                 if resp.status_code == 404:
                     logger.warning(f"Image not found: {safe_name}")
                     return []
@@ -200,13 +229,15 @@ class DockerHubClient(ImageRepositoryInterface):
                     logger.error("Docker Hub API returned a non-object body; stopping pagination")
                     break
 
+                before = len(tags)
                 results = data.get("results", [])
                 for tag_data in results if isinstance(results, list) else []:
                     if not isinstance(tag_data, dict):
                         continue
                     tag_name = tag_data.get("name", "")
-                    if not tag_name:
+                    if not isinstance(tag_name, str) or not tag_name or tag_name in seen_tags:
                         continue
+                    seen_tags.add(tag_name)
 
                     last_updated = None
                     lu_str = tag_data.get("last_updated")
@@ -229,8 +260,11 @@ class DockerHubClient(ImageRepositoryInterface):
                         )
                     )
 
-                url = data.get("next")
-            except (httpx.HTTPError, ValueError) as e:
+                next_url = data.get("next")
+                if len(tags) == before or not isinstance(next_url, str):
+                    break
+                url = str(page.join(next_url))
+            except (httpx.HTTPError, httpx.InvalidURL, ValueError, TimeoutError) as e:
                 # Network blips, non-429 API errors, and a 200 whose body
                 # is not JSON (ValueError -- json.JSONDecodeError is a
                 # subclass, and was not caught here before) all degrade to

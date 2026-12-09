@@ -1,27 +1,4 @@
-"""`dockerls provenance` -- conferir um documento de procedência, e atestá-lo.
-
-O `build --provenance` arquiva um JSON dizendo o que entrou no build e o que
-saiu. Arquivar é metade do controle; a outra metade é alguém conferir antes de
-o artefato seguir adiante -- e era exatamente essa metade que faltava. Um
-documento que ninguém lê descreve com precisão uma imagem que ninguém sabe se
-deveria ter sido publicada.
-
-Este comando é essa leitura, e ele faz duas coisas que só fazem sentido juntas:
-
-* **Recalcula o veredito** em vez de acreditar no que está escrito. O campo
-  `"status": "VERIFIED"` de um arquivo JSON é editável por qualquer pessoa com
-  um editor de texto; a comparação entre os digests de antes e depois do build
-  não é. Ler o status gravado seria pedir ao documento que se auto-aprovasse.
-* **Recusa por código de saída** quando a procedência não fecha. É o que
-  transforma o documento em portão: num workflow, o passo de atestação só roda
-  se este comando passar, e uma imagem cuja entrada mudou durante o build nunca
-  chega a receber uma assinatura dizendo que veio dali.
-
-`--github-output` existe para o último elo: `actions/attest-build-provenance`
-precisa do nome e do digest do artefato, e tirá-los do documento (em vez de
-redigitá-los no YAML) garante que a atestação fala da mesma imagem que o scan
-mediu. Redigitar é onde a cadeia arrebenta sem ninguém perceber.
-"""
+"""Inspect the internal consistency of an archived build record."""
 
 from __future__ import annotations
 
@@ -34,8 +11,14 @@ from rich.console import Console
 
 from dockerls.cli.options import OutputFormat, parse_output_format
 from dockerls.cli.text import safe
-from dockerls.domain.value_objects.provenance import BuildProvenance, ProvenanceStatus
+from dockerls.domain.value_objects.image_reference import split_repository_and_tag
+from dockerls.domain.value_objects.provenance import (
+    BuildProvenance,
+    ProvenanceStatus,
+    is_sha256_digest,
+)
 from dockerls.exit_codes import EXIT_ERROR, EXIT_OK, EXIT_POLICY
+from dockerls.utils.validation import sanitize_image_name
 
 console = Console()
 
@@ -66,13 +49,24 @@ def provenance(
         console.no_color = True
     fmt = parse_output_format(output_format)
 
+    if github_output:
+        console.print(
+            "[red]Archived provenance cannot authorize attestation. "
+            "Use dockerls build --github-output in the publishing step.[/red]"
+        )
+        raise typer.Exit(EXIT_POLICY)
+
     path = Path(document)
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        with path.open("rb") as handle:
+            payload_bytes = handle.read(1024 * 1024 + 1)
+        if len(payload_bytes) > 1024 * 1024:
+            raise ValueError("provenance document exceeds 1 MiB")
+        raw = json.loads(payload_bytes)
     except OSError as e:
         console.print(f"[red]Error:[/red] could not read {safe(str(path))}: {safe(str(e))}")
         raise typer.Exit(EXIT_ERROR) from e
-    except json.JSONDecodeError as e:
+    except (ValueError, RecursionError) as e:
         console.print(f"[red]Error:[/red] {safe(str(path))} is not valid JSON: {safe(str(e))}")
         raise typer.Exit(EXIT_ERROR) from e
 
@@ -83,13 +77,11 @@ def provenance(
         payload = record.to_dict()
         payload["subject_name"] = subject_name
         payload["subject_digest"] = subject_digest
-        payload["attestable"] = record.is_verified and bool(subject_digest)
+        payload["attestable"] = False
+        payload["authenticated"] = False
         console.print(json.dumps(payload, indent=2, ensure_ascii=False), soft_wrap=True)
     else:
         _render(record, subject_name, subject_digest)
-
-    if github_output:
-        _write_github_output(subject_name, subject_digest, record)
 
     if not record.is_verified:
         raise typer.Exit(EXIT_POLICY)
@@ -119,6 +111,7 @@ def _subject(record: BuildProvenance) -> tuple[str, str]:
 
 def _render(record: BuildProvenance, subject_name: str, subject_digest: str) -> None:
     color = _COLORS.get(record.status, "white")
+    console.print("[dim]Archived record. Authenticity has not been verified.[/dim]")
     console.print(f"\n[bold]{safe(record.tag or '(no tag)')}[/bold]")
     console.print(f"  [{color}]{record.status}[/{color}]  [dim]{safe(record.explain())}[/dim]\n")
 
@@ -141,22 +134,21 @@ def _render(record: BuildProvenance, subject_name: str, subject_digest: str) -> 
     console.print(f"    scanner     {safe(record.artifact.scanner or '(not recorded)')}\n")
 
 
-def _write_github_output(name: str, digest: str, record: BuildProvenance) -> None:
-    """Publica o sujeito da atestação para o próximo passo do workflow.
-
-    Fora do Actions a variável não existe, e escrever num caminho arbitrário
-    seria efeito colateral fora de contexto: o comando avisa e segue.
-    """
-    destination = os.environ.get("GITHUB_OUTPUT", "")
-    if not destination:
-        console.print(
-            "[yellow]$GITHUB_OUTPUT is not set: --github-output only has an effect "
-            "inside a GitHub Actions workflow.[/yellow]"
+def write_build_github_output(record: BuildProvenance) -> None:
+    """Emit an attestation subject from the live, successful publishing operation."""
+    reference = record.artifact.published_reference
+    digest = record.artifact.repo_digest
+    if not record.is_verified or not record.artifact.scanner or not is_sha256_digest(digest):
+        raise ValueError(
+            "attestation requires measured input, a completed scan and a published digest"
         )
-        return
-    linhas = f"subject-name={name}\nsubject-digest={digest}\nprovenance-status={record.status}\n"
-    try:
-        with Path(destination).open("a", encoding="utf-8") as handle:
-            handle.write(linhas)
-    except OSError as e:
-        console.print(f"[yellow]Could not write to $GITHUB_OUTPUT: {safe(str(e))}[/yellow]")
+    if not reference or sanitize_image_name(reference) != reference or "@" in reference:
+        raise ValueError("attestation requires a valid published image reference")
+    name, _ = split_repository_and_tag(reference)
+    if any(not part or part in (".", "..") for part in name.split("/")):
+        raise ValueError("attestation requires a canonical image repository")
+    destination = os.environ.get("GITHUB_OUTPUT")
+    if not destination:
+        raise ValueError("$GITHUB_OUTPUT is required to write the attestation subject")
+    with Path(destination).open("a", encoding="utf-8") as handle:
+        handle.write(f"subject-name={name}\nsubject-digest={digest}\nprovenance-status=VERIFIED\n")

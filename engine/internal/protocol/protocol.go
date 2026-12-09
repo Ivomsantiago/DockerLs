@@ -13,7 +13,7 @@ package protocol
 
 // Version é a versão do contrato. Incrementar sempre que o sentido de um
 // campo mudar (renomear, remover, ou alterar a unidade de um número).
-const Version = 2
+const Version = 3
 
 // Target é uma imagem a medir.
 type Target struct {

@@ -26,8 +26,15 @@ não pôde ser verificada não é apresentada como verificada.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from enum import StrEnum
+
+_SHA256 = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def is_sha256_digest(value: str) -> bool:
+    return _SHA256.fullmatch(value) is not None
 
 
 class ProvenanceStatus(StrEnum):
@@ -87,15 +94,22 @@ class BuildProvenance:
 
     @property
     def status(self) -> ProvenanceStatus:
-        if not self.source.dockerfile or not self.source_after.dockerfile:
+        if not all(
+            is_sha256_digest(value)
+            for value in (
+                self.source.dockerfile,
+                self.source.context,
+                self.source_after.dockerfile,
+                self.source_after.context,
+                self.artifact.image_id,
+            )
+        ):
             return ProvenanceStatus.INCOMPLETE
         if (
             self.source.dockerfile != self.source_after.dockerfile
             or self.source.context != self.source_after.context
         ):
             return ProvenanceStatus.INPUT_CHANGED
-        if not self.artifact.image_id:
-            return ProvenanceStatus.INCOMPLETE
         return ProvenanceStatus.VERIFIED
 
     @property

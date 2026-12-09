@@ -54,7 +54,7 @@ class UnsafeYAMLError(ValueError):
     """A document was refused before or after parsing, on a safety bound."""
 
 
-def safe_load_yaml(raw: str | bytes, *, origin: str = "<yaml>") -> Any:
+def safe_load_yaml(raw: str | bytes, *, origin: str = "<yaml>", include_source: bool = True) -> Any:
     """Parse `raw` with `yaml.safe_load` behind explicit resource bounds.
 
     Returns whatever the document contained (usually a dict). Raises
@@ -81,7 +81,8 @@ def safe_load_yaml(raw: str | bytes, *, origin: str = "<yaml>") -> Any:
         try:
             node = loader.get_single_node()
         except yaml.YAMLError as e:
-            raise UnsafeYAMLError(f"{origin}: malformed YAML ({e})") from e
+            detail = f" ({e})" if include_source else ""
+            raise UnsafeYAMLError(f"{origin}: malformed YAML{detail}") from e
         except RecursionError as e:
             raise UnsafeYAMLError(f"{origin}: document nesting exhausted the parser") from e
 
@@ -98,7 +99,8 @@ def safe_load_yaml(raw: str | bytes, *, origin: str = "<yaml>") -> Any:
         try:
             data = loader.construct_document(node)
         except yaml.YAMLError as e:
-            raise UnsafeYAMLError(f"{origin}: malformed YAML ({e})") from e
+            detail = f" ({e})" if include_source else ""
+            raise UnsafeYAMLError(f"{origin}: malformed YAML{detail}") from e
         except RecursionError as e:
             raise UnsafeYAMLError(f"{origin}: document nesting exhausted the parser") from e
     finally:

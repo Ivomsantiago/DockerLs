@@ -19,6 +19,17 @@ _IMAGE_NAME_PATTERN = re.compile(
 _MAX_NAME_LENGTH = 256
 
 
+_REPOSITORY_COMPONENT = re.compile(r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*")
+
+
+def valid_repository_path(value: str) -> bool:
+    return (
+        bool(value)
+        and len(value) <= 255
+        and all(_REPOSITORY_COMPONENT.fullmatch(part) is not None for part in value.split("/"))
+    )
+
+
 def sanitize_image_name(name: str) -> str:
     name = name.strip()
     if not name:

@@ -351,7 +351,7 @@ class TestSignatureVerification:
         outcome = await installer.install(plan, cosign=_Cosign())
 
         assert outcome.installed is False
-        assert "invalid signature" in outcome.detail
+        assert "did not verify the signature" in outcome.detail
         assert not (plan.destination / "grype").exists()
 
     async def test_a_valid_signature_is_reported(self, tmp_path):
@@ -430,22 +430,18 @@ class TestSignatureVerification:
         outcome = await _installer(routes).install(plan, cosign=_Cosign())
 
         assert order == ["signature"]
-        assert "invalid signature" in outcome.detail
+        assert "did not verify the signature" in outcome.detail
 
-    async def test_no_cosign_is_an_absence_and_not_a_refusal(self, tmp_path):
+    async def test_no_cosign_blocks_signed_release(self, tmp_path):
         archive = _tarball({"grype": BINARY})
         plan = _signed_plan(tmp_path)
 
         outcome = await _installer(self._routes(plan, archive)).install(plan, cosign=None)
 
-        assert outcome.installed is True
-        assert outcome.signature_verified is None
-        # O tmp_path do pytest carrega o nome do teste, e "cosign" aparece
-        # nele; a asserção olha só o prefixo da frase, que é onde a
-        # verificação seria anunciada.
-        assert outcome.detail.startswith("verified sha256")
+        assert not outcome.installed
+        assert "Cosign is required" in outcome.detail
 
-    async def test_an_inconclusive_cosign_is_an_absence_and_not_an_approval(self, tmp_path):
+    async def test_an_inconclusive_cosign_blocks_install(self, tmp_path):
         """`None` do verificador é "não consegui concluir" -- rede fora,
         Rekor indisponível. Nunca vira `True`."""
 
@@ -458,8 +454,8 @@ class TestSignatureVerification:
 
         outcome = await _installer(self._routes(plan, archive)).install(plan, cosign=_Cosign())
 
-        assert outcome.installed is True
-        assert outcome.signature_verified is None
+        assert not outcome.installed
+        assert "did not verify" in outcome.detail
 
     async def test_a_project_without_known_signatures_installs_on_the_checksum_alone(
         self, tmp_path
@@ -486,7 +482,7 @@ class TestSignatureVerification:
         assert outcome.installed is True
         assert outcome.signature_verified is None
 
-    async def test_missing_signature_material_does_not_block_the_install(self, tmp_path):
+    async def test_missing_signature_material_blocks_install(self, tmp_path):
         """O par `.sig`/`.pem` não veio (404, rede). É ausência de
         verificação, e o checksum publicado continua valendo."""
 
@@ -501,8 +497,8 @@ class TestSignatureVerification:
 
         outcome = await _installer(routes).install(plan, cosign=_Cosign())
 
-        assert outcome.installed is True
-        assert outcome.signature_verified is None
+        assert not outcome.installed
+        assert "signature material unavailable" in outcome.detail
 
     def test_the_signature_urls_are_part_of_what_the_user_consents_to(self, tmp_path):
         """Uma URL que a confirmação não mostrou é uma URL que ninguém

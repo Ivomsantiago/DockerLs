@@ -82,6 +82,7 @@ class DecisionSummary(BaseModel):
     identity_status: str = ""
     identity_note: str = ""
     reason: str = ""
+    scan_status: str = ""
     critical: int | None = None
     high: int | None = None
     medium: int | None = None
@@ -170,12 +171,14 @@ def _fill_from_analysis(
     summary.identity_status = image.identity_status or "UNRESOLVED"
     summary.identity_note = _identity_note(analysis)
     summary.reason = analysis.why[0] if analysis.why else ""
-    summary.critical = scan.critical_count
-    summary.high = scan.high_count
-    summary.medium = scan.medium_count
-    summary.low = scan.low_count
-    summary.fixable = scan.fixable_count
-    summary.total = scan.total_count
+    summary.scan_status = scan.status.value
+    if scan.is_verified:
+        summary.critical = scan.critical_count
+        summary.high = scan.high_count
+        summary.medium = scan.medium_count
+        summary.low = scan.low_count
+        summary.fixable = scan.fixable_count
+        summary.total = scan.total_count
     summary.score_disputed = analysis.scan_divergence
     summary.score = None if analysis.scan_divergence else analysis.security_score
     summary.tier = analysis.tier
@@ -184,7 +187,7 @@ def _fill_from_analysis(
     summary.blocker_reasons = list(analysis.readiness_reasons)
     summary.confidence = analysis.confidence.value
     summary.confidence_reasons = list(analysis.confidence_reasons)
-    summary.measured_at = prov.measured_at or scan.scan_timestamp
+    summary.measured_at = (prov.measured_at or scan.scan_timestamp) if scan.is_verified else ""
     summary.measurement_age_seconds = age_seconds(summary.measured_at, now)
     summary.db_revision = prov.db_revision
     summary.db_age_seconds = age_seconds(prov.db_revision, now)

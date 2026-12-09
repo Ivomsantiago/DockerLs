@@ -24,9 +24,7 @@ O caminho aqui faz o que aquele script faria, verificando:
    GitHub Actions -- sem isso, o cosign responderia "alguém assinou", que é
    uma pergunta diferente da que importa.
 
-   Só uma assinatura **inválida** aborta. Projeto sem assinatura conhecida,
-   cosign ausente ou cosign inconclusivo devolvem `None`: ausência de
-   verificação, dita como ausência, e a instalação segue pelo checksum;
+   Releases com assinatura exigem confirmação do Cosign antes da instalação;
 5. extrai **apenas** o binário, para um diretório do usuário.
 
 Nada baixado é executado. A extração é feita pelo `tarfile`/`zipfile` do
@@ -42,19 +40,30 @@ nem meio binário no PATH.
 
 from __future__ import annotations
 
+import gzip
 import hashlib
+import io
+import json
 import os
 import shutil
+import stat
+import struct
 import tarfile
 import tempfile
+import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 import httpx
-from loguru import logger
 
+from dockerls.domain.value_objects.tool_release import INSTALLABLE
+from dockerls.infrastructure.network.guarded_client import (
+    bounded_stream,
+    guarded_async_client,
+    read_bounded,
+)
 from dockerls.infrastructure.network.host_guard import host_of_url
 
 if TYPE_CHECKING:
@@ -74,6 +83,21 @@ MAX_CHECKSUMS_BYTES = 1024 * 1024
 #: qualquer processo pode reescrever é um binário que qualquer processo
 #: pode trocar.
 BINARY_MODE = 0o755
+
+
+MAX_ARCHIVE_MEMBERS = 4096
+MAX_EXPANDED_BYTES = 1024 * 1024 * 1024
+MAX_BINARY_BYTES = 512 * 1024 * 1024
+EXTRACT_TIMEOUT = 60
+_RELEASE_HOSTS = frozenset(
+    {
+        "github.com",
+        "api.github.com",
+        "release-assets.githubusercontent.com",
+        "objects.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+    }
+)
 
 
 class InstallError(RuntimeError):
@@ -141,7 +165,7 @@ class ToolInstaller:
     def _client(self) -> httpx.AsyncClient:
         if self._client_factory is not None:
             return self._client_factory()  # type: ignore[operator,no-any-return]
-        return httpx.AsyncClient(timeout=self._timeout, follow_redirects=True)
+        return guarded_async_client(self._guard, https_only=True, timeout=self._timeout)
 
     async def latest_version(self, spec: ToolSpec) -> str:
         """A última versão publicada, pela API de releases do projeto."""
@@ -149,10 +173,24 @@ class ToolInstaller:
         self._check_policy(url)
         try:
             async with self._client() as client:
-                resp = await client.get(url, headers={"Accept": "application/vnd.github+json"})
-                resp.raise_for_status()
-                tag = str(resp.json().get("tag_name", "")).lstrip("v")
-        except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
+                request = client.build_request(
+                    "GET", url, headers={"Accept": "application/vnd.github+json"}
+                )
+                async with bounded_stream(
+                    client, request, redirect_allowed=_release_redirect, total_timeout=self._timeout
+                ) as resp:
+                    resp.raise_for_status()
+                    raw = json.loads(await read_bounded(resp, MAX_CHECKSUMS_BYTES))
+                tag = raw.get("tag_name", "") if isinstance(raw, dict) else ""
+                tag = tag.lstrip("v") if isinstance(tag, str) else ""
+        except (
+            httpx.HTTPError,
+            TimeoutError,
+            ValueError,
+            KeyError,
+            TypeError,
+            RecursionError,
+        ) as e:
             raise InstallError(f"could not resolve the latest {spec.name} version: {e}") from e
         if not tag:
             raise InstallError(f"the {spec.name} release feed returned no version")
@@ -180,14 +218,16 @@ class ToolInstaller:
                 # política não pode abortar a tentativa de instalar a outra.
                 for url in plan.sources:
                     self._check_policy(url)
-                await self._download(plan.asset.archive_url, archive, MAX_ARCHIVE_BYTES)
 
                 # O `checksums.txt` vai para o disco, e não só para a
                 # memória: é ele o blob que a assinatura cobre, e o cosign
                 # verifica arquivo.
                 checksums_path = workdir / "checksums.txt"
-                checksums = await self._fetch_text(plan.asset.checksums_url, MAX_CHECKSUMS_BYTES)
-                checksums_path.write_text(checksums, encoding="utf-8")
+                checksums_bytes = await self._fetch_bytes(
+                    plan.asset.checksums_url, MAX_CHECKSUMS_BYTES
+                )
+                checksums_path.write_bytes(checksums_bytes)
+                checksums = checksums_bytes.decode("utf-8")
 
                 # A ordem importa: a assinatura é conferida **antes** do
                 # SHA-256. Conferir o digest primeiro compararia o arquivo
@@ -198,6 +238,7 @@ class ToolInstaller:
                 )
 
                 expected = self._expected_digest(checksums, plan.asset.archive_name)
+                await self._download(plan.asset.archive_url, archive, MAX_ARCHIVE_BYTES)
                 actual = _sha256(archive)
                 if actual != expected:
                     # Nada é extraído, nada é escrito no destino, e o
@@ -211,9 +252,9 @@ class ToolInstaller:
                 destination = self._place(binary, plan.destination, plan.asset.binary_name)
             except InstallError as e:
                 return InstallOutcome(plan.tool, installed=False, detail=str(e))
-            except (OSError, httpx.HTTPError) as e:
+            except (OSError, httpx.HTTPError, ValueError) as e:
                 return InstallOutcome(plan.tool, installed=False, detail=str(e))
-            except (tarfile.TarError, zipfile.BadZipFile, EOFError) as e:
+            except (tarfile.TarError, zipfile.BadZipFile, EOFError, RecursionError) as e:
                 # Um arquivo que o checksum aprovou mas que não abre como o
                 # formato que o nome promete. Raro, e ainda assim um
                 # resultado: sem isto a exceção escapava de um método cuja
@@ -247,29 +288,23 @@ class ToolInstaller:
         plan: InstallPlan,
         workdir: Path,
     ) -> bool | None:
-        """Confere a assinatura do `checksums.txt`, quando há o que conferir.
-
-        A cadeia é esta e não é mais longa: a assinatura prova que o
-        `checksums.txt` é o que o projeto publicou, e o SHA-256 do arquivo
-        compactado contra a linha correspondente prova que o arquivo é o
-        que aquele `checksums.txt` descreve. Verificar o compactado
-        diretamente não é possível -- não há assinatura por artefato.
-
-        `None` significa **não verificado**, e é o valor honesto para três
-        situações diferentes: o projeto não publica assinatura conhecida,
-        o cosign não está instalado, ou o cosign não conseguiu concluir.
-        Nenhuma delas é "não assinado", e nenhuma delas impede a
-        instalação: o checksum publicado continua sendo verificado. Só uma
-        assinatura **inválida** aborta, porque essa é uma afirmação.
-        """
+        """Require a positive pinned-identity verification for signed releases."""
         asset = plan.asset
-        if not asset.checksums_signature_url or not asset.checksums_certificate_url:
+        signed_tool = any(spec.name == plan.tool and spec.signs_checksums for spec in INSTALLABLE)
+        if not signed_tool and not (
+            asset.checksums_signature_url or asset.checksums_certificate_url
+        ):
             return None
-        if cosign is None:
-            return None
+        if not (
+            asset.checksums_signature_url
+            and asset.checksums_certificate_url
+            and asset.signer_identity_pattern
+            and asset.signer_oidc_issuer
+        ):
+            raise InstallError(f"missing signature material for {plan.tool}")
         verify = getattr(cosign, "verify_blob", None)
         if not callable(verify):
-            return None
+            raise InstallError(f"Cosign is required to install {plan.tool}")
 
         signature = workdir / "checksums.txt.sig"
         certificate = workdir / "checksums.txt.pem"
@@ -279,11 +314,7 @@ class ToolInstaller:
             await self._download(asset.checksums_signature_url, signature, MAX_CHECKSUMS_BYTES)
             await self._download(asset.checksums_certificate_url, certificate, MAX_CHECKSUMS_BYTES)
         except (OSError, httpx.HTTPError) as e:
-            # O par de assinatura não veio. É ausência de verificação, e a
-            # instalação segue pelo checksum -- que é exatamente o que
-            # acontecia antes de este caminho existir.
-            logger.debug(f"signature material unavailable for {plan.tool}: {e}")
-            return None
+            raise InstallError(f"signature material unavailable for {plan.tool}") from e
 
         try:
             ok = await verify(
@@ -293,53 +324,47 @@ class ToolInstaller:
                 certificate_identity_regexp=asset.signer_identity_pattern,
                 certificate_oidc_issuer=asset.signer_oidc_issuer,
             )
-        except Exception as e:  # pragma: no cover - a verificação é best-effort
-            logger.debug(f"cosign verification unavailable for {plan.tool}: {e}")
-            return None
-
-        if ok is False:
+        except Exception as e:
+            raise InstallError(f"Cosign could not verify the {plan.tool} checksum signature") from e
+        if ok is not True:
             raise InstallError(
-                f"cosign reported an invalid signature for {plan.asset.archive_name} "
-                f"(the {asset.checksums_signature_url.rsplit('/', 1)[-1]} does not match "
-                f"an identity under {asset.signer_identity_pattern}); refusing to install"
+                f"Cosign did not verify the signature for {plan.tool}; refusing to install"
             )
-        if ok is True:
-            logger.info(f"cosign verified the checksums of {plan.tool}")
-            return True
-        # Qualquer coisa que não seja True nem False -- um duplo que
-        # devolveu outra coisa -- é tratada como não conclusiva, e nunca
-        # como aprovação.
-        return None
+        return True
 
     async def _download(self, url: str, target: Path, limit: int) -> None:
-        async with self._client() as client, client.stream("GET", url) as resp:
-            resp.raise_for_status()
+        async with (
+            self._client() as client,
+            bounded_stream(
+                client,
+                client.build_request("GET", url),
+                redirect_allowed=_release_redirect,
+                total_timeout=self._timeout,
+            ) as response,
+        ):
+            response.raise_for_status()
+            if response.headers.get("content-encoding", "identity").lower() != "identity":
+                raise InstallError("unexpected content encoding for release asset")
             total = 0
-            with target.open("wb") as fh:
-                async for chunk in resp.aiter_bytes():
+            with target.open("xb") as handle:
+                async for chunk in response.aiter_bytes():
                     total += len(chunk)
                     if total > limit:
-                        raise InstallError(f"{url} exceeded {limit} bytes; refusing it")
-                    fh.write(chunk)
+                        raise InstallError(f"release asset exceeded {limit} bytes")
+                    handle.write(chunk)
 
-    async def _fetch_text(self, url: str, limit: int) -> str:
-        """O texto de uma resposta pequena, com o teto valendo durante.
-
-        `client.get` já teria bufferizado o corpo inteiro antes de qualquer
-        checagem, então cortar `resp.content` depois media um limite que já
-        havia sido excedido: o teto existe para bound o que uma resposta
-        inesperada faz este processo alocar, e só um stream o aplica.
-        """
-        chunks: list[bytes] = []
-        total = 0
-        async with self._client() as client, client.stream("GET", url) as resp:
-            resp.raise_for_status()
-            async for chunk in resp.aiter_bytes():
-                total += len(chunk)
-                if total > limit:
-                    raise InstallError(f"{url} exceeded {limit} bytes; refusing it")
-                chunks.append(chunk)
-        return b"".join(chunks).decode("utf-8", errors="replace")
+    async def _fetch_bytes(self, url: str, limit: int) -> bytes:
+        async with (
+            self._client() as client,
+            bounded_stream(
+                client,
+                client.build_request("GET", url),
+                redirect_allowed=_release_redirect,
+                total_timeout=self._timeout,
+            ) as response,
+        ):
+            response.raise_for_status()
+            return await read_bounded(response, limit)
 
     @staticmethod
     def _expected_digest(checksums: str, archive_name: str) -> str:
@@ -363,73 +388,185 @@ class ToolInstaller:
 
     @staticmethod
     def _extract(archive: Path, workdir: Path, binary_name: str) -> Path:
-        """Extrai só o binário, recusando qualquer caminho que escape.
-
-        Um membro chamado `../../.ssh/authorized_keys` é como uma extração
-        ingênua vira escrita arbitrária (CVE-2007-4559). Aqui só um membro
-        é considerado -- o que tem exatamente o nome do binário, sem
-        diretório -- e nada mais é escrito.
-        """
+        """Extract the named regular executable within the expansion budget."""
         out = workdir / "extracted"
         out.mkdir(exist_ok=True)
+        target = out / binary_name
+        deadline = time.monotonic() + EXTRACT_TIMEOUT
+        compressed = archive.stat().st_size
+        expansion = min(MAX_EXPANDED_BYTES, max(1024 * 1024, 250 * compressed))
 
         if archive.name.endswith(".zip"):
+            _check_zip_directory(archive)
             with zipfile.ZipFile(archive) as zf:
-                member = _safe_member(zf.namelist(), binary_name, archive.name)
-                with zf.open(member) as src, (out / binary_name).open("wb") as dst:
-                    shutil.copyfileobj(src, dst)
+                matches = [item for item in zf.infolist() if item.filename == binary_name]
+                if len(matches) == 1:
+                    info = matches[0]
+                    mode = info.external_attr >> 16
+                    if info.is_dir() or stat.S_IFMT(mode) not in (0, stat.S_IFREG):
+                        raise InstallError(f"{binary_name} is not a regular file")
+                    with zf.open(info) as src:
+                        _copy_binary(src, target, info.file_size, expansion, deadline)
+                    return target
         else:
-            with tarfile.open(archive, "r:gz") as tf:
-                member = _safe_member(tf.getnames(), binary_name, archive.name)
-                info = tf.getmember(member)
-                if not info.isfile():
-                    raise InstallError(f"{member} in {archive.name} is not a regular file")
-                extracted = tf.extractfile(info)
-                if extracted is None:
-                    raise InstallError(f"could not read {member} from {archive.name}")
-                with extracted as src, (out / binary_name).open("wb") as dst:
-                    shutil.copyfileobj(src, dst)
+            with (
+                gzip.open(archive, "rb") as unpacked,
+                tarfile.open(
+                    fileobj=_LimitedArchive(unpacked, expansion, deadline),
+                    mode="r|",
+                    tarinfo=_BudgetTarInfo,
+                ) as tf,
+            ):
+                for count, member in enumerate(tf, start=1):
+                    if count > MAX_ARCHIVE_MEMBERS or member.size > expansion:
+                        raise InstallError("archive exceeds its member or size budget")
+                    if member.name != binary_name:
+                        continue
+                    if not member.isfile() or member.issparse() or target.exists():
+                        raise InstallError(f"{binary_name} is not a unique regular file")
+                    extracted = tf.extractfile(member)
+                    if extracted is None:
+                        raise InstallError(f"could not read {binary_name}")
+                    with extracted:
+                        _copy_binary(extracted, target, member.size, expansion, deadline)
+                if target.is_file():
+                    return target
 
-        return out / binary_name
+        raise InstallError(
+            f"{archive.name} does not contain {binary_name} as a unique regular file at its root"
+        )
 
     @staticmethod
     def _place(binary: Path, destination: Path, name: str) -> Path:
-        """Move o binário verificado para o destino, atomicamente.
-
-        `os.replace` dentro do mesmo sistema de arquivos é atômico, então
-        nunca existe um instante em que o destino contém meio binário. Se
-        cruzar sistemas de arquivos, cai para copiar e renomear -- ainda
-        sem expor um arquivo parcial com o nome final.
-        """
-        destination.mkdir(parents=True, exist_ok=True)
+        """Stage a verified executable exclusively and install it atomically."""
+        destination = Path(os.path.abspath(destination))
+        for directory in (*reversed(destination.parents), destination):
+            try:
+                directory.mkdir(mode=0o755, exist_ok=True)
+                info = directory.lstat()
+            except OSError as e:
+                raise InstallError(f"unsafe install directory: {directory}") from e
+            if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                raise InstallError(f"unsafe install directory: {directory}")
+            if os.name == "posix":
+                trusted = info.st_uid in (0, os.getuid())
+                sticky_parent = directory != destination and bool(info.st_mode & stat.S_ISVTX)
+                if not trusted or (info.st_mode & 0o022 and not sticky_parent):
+                    raise InstallError(f"unsafe install directory permissions: {directory}")
+        original = destination.lstat()
+        fd, name_on_disk = tempfile.mkstemp(prefix=f".{name}.", dir=destination)
+        staging = Path(name_on_disk)
         final = destination / name
-        binary.chmod(BINARY_MODE)
-        staging = destination / f".{name}.dockerls-partial"
         try:
-            shutil.copy2(binary, staging)
-            staging.chmod(BINARY_MODE)
+            with os.fdopen(fd, "wb") as target, binary.open("rb") as source:
+                shutil.copyfileobj(source, target)
+                target.flush()
+                if hasattr(os, "fchmod"):
+                    os.fchmod(target.fileno(), BINARY_MODE)
+                os.fsync(target.fileno())
+            if (
+                not os.path.samestat(original, destination.lstat())
+                or destination != destination.resolve()
+            ):
+                raise InstallError("install directory changed before replacement")
             os.replace(staging, final)
-        except OSError:
+        finally:
             staging.unlink(missing_ok=True)
-            raise
         return final
 
 
-def _safe_member(names: list[str], binary_name: str, archive_name: str) -> str:
-    """O membro que é exatamente o binário, na raiz do arquivo.
+def _release_redirect(url: httpx.URL) -> bool:
+    return url.host in _RELEASE_HOSTS and url.port is None
 
-    Comparar pelo nome completo, e não por sufixo, é o que impede que
-    `evil/../../trivy` ou `nested/trivy` sejam aceitos: o release publica o
-    binário na raiz, então qualquer outra forma não é o que se espera dele.
-    """
-    if binary_name in names:
-        return binary_name
-    raise InstallError(f"{archive_name} does not contain {binary_name} at its root")
+
+def _check_zip_directory(archive: Path) -> None:
+    # Inspect the end record before ZipFile allocates objects for the directory.
+    with archive.open("rb") as handle:
+        size = archive.stat().st_size
+        handle.seek(max(0, size - 65_557))
+        tail = handle.read(65_557)
+    start = tail.rfind(b"PK\x05\x06")
+    if start < 0 or len(tail) - start < 22:
+        raise InstallError("invalid ZIP end record")
+    _, disk, directory_disk, count_disk, count, directory_bytes, directory_offset, comment = (
+        struct.unpack_from("<4s4H2IH", tail, start)
+    )
+    if (
+        len(tail) - start != 22 + comment
+        or disk
+        or directory_disk
+        or count_disk != count
+        or count > MAX_ARCHIVE_MEMBERS
+        or directory_bytes > 4 * 1024 * 1024
+        or directory_offset + directory_bytes > size - (len(tail) - start)
+    ):
+        raise InstallError("ZIP directory exceeds archive limits")
+    # Bound actual records even if the count in the end record was forged.
+    with archive.open("rb") as handle:
+        handle.seek(directory_offset)
+        directory = handle.read(directory_bytes)
+    offset = 0
+    for _ in range(count):
+        if directory[offset : offset + 4] != b"PK\x01\x02" or offset + 46 > len(directory):
+            raise InstallError("invalid ZIP directory")
+        fields = struct.unpack_from("<3H", directory, offset + 28)
+        offset += 46 + sum(fields)
+    if offset != len(directory):
+        raise InstallError("invalid ZIP directory size")
+
+
+class _BudgetTarInfo(tarfile.TarInfo):
+    """Cap metadata headers before tarfile allocates or recurses through them."""
+
+    @classmethod
+    def frombuf(cls, buf: bytes | bytearray, encoding: str, errors: str) -> _BudgetTarInfo:
+        info = super().frombuf(buf, encoding, errors)
+        metadata_types = (
+            tarfile.XHDTYPE,
+            tarfile.XGLTYPE,
+            tarfile.GNUTYPE_LONGNAME,
+            tarfile.GNUTYPE_LONGLINK,
+        )
+        if info.type in metadata_types and info.size > 64 * 1024:
+            raise InstallError("archive metadata exceeds its size limit")
+        return info
+
+
+class _Readable(Protocol):
+    def read(self, length: int, /) -> bytes: ...
+
+
+class _LimitedArchive(io.RawIOBase):
+    def __init__(self, source: _Readable, limit: int, deadline: float):
+        super().__init__()
+        self.source = source
+        self.remaining = limit
+        self.deadline = deadline
+
+    def read(self, length: int = -1, /) -> bytes:
+        if time.monotonic() > self.deadline:
+            raise InstallError("archive extraction timed out")
+        count = self.remaining + 1
+        data = self.source.read(count if length < 0 else min(length, count))
+        self.remaining -= len(data)
+        if self.remaining < 0:
+            raise InstallError("archive exceeds its expansion budget")
+        return data
+
+
+def _copy_binary(source: _Readable, target: Path, size: int, budget: int, deadline: float) -> None:
+    if not 0 < size <= min(budget, MAX_BINARY_BYTES):
+        raise InstallError("binary exceeds its expansion budget or is empty")
+    if shutil.disk_usage(target.parent).free < size:
+        raise InstallError("insufficient disk space for release binary")
+    reader = _LimitedArchive(source, size, deadline)
+    with target.open("xb") as handle:
+        while block := reader.read(256 * 1024):
+            handle.write(block)
+    if reader.remaining != 0:
+        raise InstallError("archive binary size does not match its metadata")
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for block in iter(lambda: fh.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()

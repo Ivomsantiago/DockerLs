@@ -97,10 +97,9 @@ class TestAddressClassification:
         assert NetworkPolicy().decide_addresses(_addresses(address)) is expected
 
     @pytest.mark.parametrize("address", ["8.8.8.8", "2606:4700::1", "::ffff:10.0.0.5"])
-    def test_ordinary_destinations_are_unaffected(self, address):
-        """Including an IPv4-mapped *private* address: unwrapping must not
-        turn a legitimate internal registry into a refusal."""
-        assert NetworkPolicy().decide_addresses(_addresses(address)) is NetworkDecision.ALLOWED
+    def test_ordinary_destinations_are_unaffected_when_private_ranges_are_enabled(self, address):
+        policy = NetworkPolicy(allow_private_networks=True)
+        assert policy.decide_addresses(_addresses(address)) is NetworkDecision.ALLOWED
 
     def test_the_special_refusal_names_a_way_out(self):
         policy = NetworkPolicy()
@@ -190,6 +189,7 @@ class TestTokenRealm:
         [
             "file:///etc/passwd",
             "gopher://127.0.0.1:6379/_INFO",
+            "http://registry.internal:5000/auth",
             "/relative/token",
             "",
             "not a url at all",
@@ -201,7 +201,7 @@ class TestTokenRealm:
 
     @pytest.mark.parametrize(
         "realm",
-        ["https://auth.docker.io/token", "http://registry.internal:5000/auth"],
+        ["https://auth.docker.io/token", "https://registry.internal:5000/auth"],
     )
     def test_ordinary_realms_are_accepted(self, realm):
         assert is_fetchable_realm(realm) is True

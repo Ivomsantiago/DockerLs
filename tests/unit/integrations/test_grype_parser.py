@@ -4,6 +4,7 @@ import pytest
 
 from dockerls.domain.entities.scan_result import ScanStatus
 from dockerls.integrations.grype.scanner import GrypeScanner
+from dockerls.integrations.scan_report import InvalidScanReportError
 from tests.unit.integrations.conftest import stub_path
 
 
@@ -92,13 +93,13 @@ class TestGrypeParserIsNullSafe:
         result = scanner._parse_results("node:22", data)
         assert result.vulnerabilities[0].fixed_version == ""
 
-    def test_null_artifact_does_not_raise(self):
+    def test_null_artifact_is_rejected(self):
         scanner = GrypeScanner()
         data = {
             "matches": [{"vulnerability": {"id": "CVE-1", "severity": "High"}, "artifact": None}]
         }
-        result = scanner._parse_results("node:22", data)
-        assert result.vulnerabilities[0].package_name == ""
+        with pytest.raises(InvalidScanReportError):
+            scanner._parse_results("node:22", data)
 
     def test_a_non_dict_location_entry_does_not_raise(self):
         scanner = GrypeScanner()
@@ -126,17 +127,17 @@ class TestGrypeParserIsNullSafe:
         result = scanner._parse_results("node:22", data)
         assert result.vulnerabilities[0].target == ""
 
-    def test_null_matches_list_does_not_raise(self):
+    def test_null_matches_list_is_rejected(self):
         scanner = GrypeScanner()
-        result = scanner._parse_results("node:22", {"matches": None})
-        assert result.total_count == 0
+        with pytest.raises(InvalidScanReportError):
+            scanner._parse_results("node:22", {"matches": None})
 
-    def test_missing_matches_key_does_not_raise(self):
+    def test_missing_matches_key_is_rejected(self):
         scanner = GrypeScanner()
-        result = scanner._parse_results("node:22", {})
-        assert result.total_count == 0
+        with pytest.raises(InvalidScanReportError):
+            scanner._parse_results("node:22", {})
 
-    def test_a_match_entry_that_is_not_a_dict_is_skipped(self):
+    def test_a_match_entry_that_is_not_a_dict_is_rejected(self):
         scanner = GrypeScanner()
         data = {
             "matches": [
@@ -147,8 +148,8 @@ class TestGrypeParserIsNullSafe:
                 },
             ]
         }
-        result = scanner._parse_results("node:22", data)
-        assert result.total_count == 1
+        with pytest.raises(InvalidScanReportError):
+            scanner._parse_results("node:22", data)
 
     def test_a_non_dict_cvss_entry_does_not_raise(self):
         scanner = GrypeScanner()

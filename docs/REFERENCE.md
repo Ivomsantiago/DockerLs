@@ -2145,75 +2145,25 @@ quando carrega ou quando não há arquivo nenhum. No `build`, uma regra violada 
 
 ### provenance
 
-Confere um documento escrito por `build --provenance` e prepara a atestação.
-Arquivar é metade do controle; a outra metade é alguém conferir antes de o
-artefato seguir adiante — e era essa metade que faltava. Um documento que
-ninguém lê descreve com precisão uma imagem que ninguém sabe se deveria ter
-sido publicada.
+Inspeciona os hashes e o estado de um documento escrito por `build --provenance`.
+O comando valida a consistência interna do JSON. Em JSON, `authenticated` e
+`attestable` são falsos para o documento importado.
 
-```bash
-dockerls provenance ./supply-chain.json                  # confere e mostra a cadeia
-dockerls provenance ./supply-chain.json --format json    # para o pipeline consumir
-dockerls provenance ./supply-chain.json --github-output  # dentro do GitHub Actions
-```
+\`\`\`bash
+dockerls provenance ./supply-chain.json
+dockerls provenance ./supply-chain.json --format json
+\`\`\`
 
-```console
-$ dockerls provenance ./supply-chain.json
+**Códigos de saída**
 
-minha-app:1.0
-  VERIFIED  entrada e saída digeridas, e a entrada não mudou durante o build
+`0` indica hashes canônicos e consistentes. `2` indica medições
+incompletas ou divergentes. `1` indica erro de leitura ou JSON inválido.
 
-  entrada
-    Dockerfile  sha256:9f2c...
-    contexto    sha256:41ae...  (128 arquivo(s))
-    revisão     4b1c9d2  (com alterações não commitadas)
-    base        python:3.12-alpine -> sha256:d09d15e6...
-
-  saída
-    sujeito     ghcr.io/org/minha-app:1.0
-    digest      sha256:7c3b...  (manifesto no registry)
-    scanner     trivy 0.58.0
-
-$ echo $?
-0
-```
-
-**O veredito é recalculado, não lido.** O campo `"status": "VERIFIED"` de um
-arquivo JSON é editável por qualquer pessoa com um editor de texto; a
-comparação entre os digests de antes e depois do build não é. Ler o status
-gravado seria pedir ao documento que se auto-aprovasse.
-
-**Exit codes:** `2` quando a procedência não fecha — `INPUT_CHANGED` (o
-Dockerfile ou o contexto mudaram durante o build), `INCOMPLETE` (parte da
-entrada ou da saída não pôde ser digerida) ou sem digest do artefato (uma
-assinatura aponta para bytes, e "a imagem com esta tag" não são bytes). `1`
-quando o arquivo não existe ou não é JSON válido. `0` só quando a cadeia fecha.
-
-#### Fechando a cadeia no GitHub Actions
-
-`--github-output` escreve `subject-name`, `subject-digest` e
-`provenance-status` em `$GITHUB_OUTPUT`, para que
-`actions/attest-build-provenance` ateste **exatamente a imagem que o scan
-mediu**. Tirar o digest do documento em vez de redigitá-lo no YAML é o que
-impede o caso silencioso: uma assinatura perfeitamente válida apontando para
-bytes que ninguém escaneou.
-
-```yaml
-- name: Conferir a procedência
-  id: provenance
-  run: dockerls provenance provenance.json --github-output
-
-- name: Atestar a imagem publicada
-  uses: actions/attest-build-provenance@v2
-  with:
-    subject-name: ${{ steps.provenance.outputs.subject-name }}
-    subject-digest: ${{ steps.provenance.outputs.subject-digest }}
-    push-to-registry: true
-```
-
-O passo de assinar simplesmente não roda sobre um build cuja entrada mudou no
-meio do caminho: o comando anterior falha o job. O workflow completo está em
-[`examples/github/image-release.yml`](examples/github/image-release.yml).
+Para atestar no GitHub Actions, use `dockerls build --github-output` no passo
+de build, scan e publicação. O comando só escreve `subject-name`,
+`subject-digest` e `provenance-status` em `$GITHUB_OUTPUT` com procedência
+verificada, scan concluído e digest retornado pelo push. Veja o
+[workflow de exemplo](../examples/github/image-release.yml).
 
 ### verify
 
@@ -2678,12 +2628,15 @@ cujo registro A aponta para 127.0.0.1 são a mesma requisição), e exige que
 |---|---|---|
 | `network_allow_loopback` | `false` | é o caminho para serviços do próprio runner |
 | `network_allow_link_local` | `false` | `169.254.0.0/16` é onde vivem as credenciais de instância |
-| `network_allow_private_networks` | **`true`** | registry interno é infraestrutura legítima e comum |
+| `network_allow_private_networks` | **`false`** | acesso a endereços privados exige autorização explícita |
 | `network_allowed_hosts` | `[]` | allowlist explícita, vence os três acima |
 
-Permitir RFC1918 por padrão é deliberado: bloquear `10.x` fecharia o SSRF e
-quebraria todo mundo que roda um registry interno. Quem quer o modo estrito
-desliga num ajuste.
+Adicione o host exato do registry interno a `network_allowed_hosts`. Para
+Trivy, Grype e a engine opcional, hosts fora do conjunto de registries
+conhecidos exigem esse opt-in porque os scanners administram as próprias
+conexões. Em CI, aplique também a política de saída da rede aos scanners e ao
+daemon Docker. O cliente HTTP do DockerLs fixa o endereço IP aprovado para
+cada nova conexão e mantém o hostname original para TLS.
 
 ---
 
@@ -3630,7 +3583,7 @@ dockerls recommend node --workers 0  # explicitamente automático
 
 | Configuração                      | Padrão | O que faz |
 |-----------------------------------|--------|-----------|
-| `network_allow_private_networks`  | `true`  | Permite registries em faixas RFC1918 |
+| `network_allow_private_networks`  | `false`  | Permite registries em faixas RFC1918 |
 | `network_allow_loopback`          | `false` | Permite referências que resolvem para loopback |
 | `network_allow_link_local`        | `false` | Permite link-local, incluindo o endpoint de metadados |
 | `network_allowed_hosts`           | `[]`    | Hosts liberados independentemente de onde resolvem |
