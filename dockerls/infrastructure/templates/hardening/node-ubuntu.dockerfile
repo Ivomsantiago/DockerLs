@@ -11,7 +11,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl ca-certificates build-essential \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
+    && apt-get install -y --no-install-recommends nodejs=22.23.4-1nodesource1 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -35,7 +35,7 @@ ENV NODE_ENV=production
 RUN apt-get update && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends curl ca-certificates \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
+    && apt-get install -y --no-install-recommends nodejs=22.23.4-1nodesource1 \
     && groupadd -g 10001 nodeuser \
     && useradd -u 10001 -g nodeuser -s /usr/sbin/nologin -m nodeuser \
     && apt-get purge -y curl \
